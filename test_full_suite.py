@@ -327,6 +327,14 @@ def run_tests():
     assert updated_items[test_prod_id]["offers"] == new_test_offers, f"Offer update failed: {updated_items[test_prod_id].get('offers')}"
     print("  ✅ Database Offer Change transition verified (offers updated and re-loaded cleanly).")
 
+    # Test Per-Product Pincode Update & Follow-up Preset Constants
+    assert bot.DEFAULT_PRODUCT_PINCODES == ("121002", "125103", "127021"), f"Unexpected default product pincodes: {bot.DEFAULT_PRODUCT_PINCODES}"
+    pin_updated = database.update_product_pincode(test_prod_id, "121002", user_id=test_user_id)
+    assert pin_updated is True, "Failed to update per-product pincode"
+    updated_items = {item["id"]: item for item in database.get_user_products(test_user_id)}
+    assert updated_items[test_prod_id]["pincode"] == "121002", f"Expected pincode 121002, got {updated_items[test_prod_id].get('pincode')}"
+    print("  ✅ Per-product pincode update & preset PINs (121002, 125103, 127021 + Custom) verified.")
+
     # Cleanup test user entries
     database.clear_user_products(test_user_id)
     print("  ✅ Cleanup completed.")

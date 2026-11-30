@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 
 from telegram import (
     Update,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
@@ -43,6 +44,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 900))
 RESTOCK_ONLY_TARGET = 999999999.0
+DEFAULT_PRODUCT_PINCODES = ("121002", "125103", "127021")
 
 # Setup Logging
 logging.basicConfig(
@@ -252,6 +254,28 @@ def build_sellers_message(seller_data: dict, user_pin: str) -> tuple[str, Inline
         [InlineKeyboardButton(f"🛒 View on {platform}", url=product["url"])],
     ]
     return text, InlineKeyboardMarkup(keyboard)
+
+
+async def send_pincode_followup(message, product_id: int, product_title: str, current_pin: str) -> None:
+    """Send a follow-up prompt after tracking starts so user can pick a preset or custom PIN for that product."""
+    title_escaped = html.escape((product_title or "Tracked Product")[:60])
+    keyboard = [
+        [
+            InlineKeyboardButton(f"📍 {DEFAULT_PRODUCT_PINCODES[0]}", callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[0]}"),
+            InlineKeyboardButton(f"📍 {DEFAULT_PRODUCT_PINCODES[1]}", callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[1]}"),
+        ],
+        [
+            InlineKeyboardButton(f"📍 {DEFAULT_PRODUCT_PINCODES[2]}", callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[2]}"),
+            InlineKeyboardButton("✏️ Custom", callback_data=f"prodpin_{product_id}_custom"),
+        ],
+    ]
+    text = (
+        f"📍 <b>Set Delivery PIN Code for this Product</b>\n"
+        f"📦 <b>{title_escaped}...</b>\n"
+        f"Current PIN: <code>{html.escape(str(current_pin))}</code>\n\n"
+        f"Choose a default PIN below or tap <b>✏️ Custom</b> to enter your own 6-digit PIN:"
+    )
+    await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ---------------------------------------------------------
@@ -561,11 +585,13 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             if len(caption) > 1000 and offers_block:
                 await update.message.reply_text(offers_block.strip()[:4090], parse_mode=ParseMode.HTML)
+            await send_pincode_followup(update.message, product_id, product["title"], user_pin)
             return
         except Exception as e:
             logger.debug(f"Could not send photo, falling back to text: {e}")
 
     await update.message.reply_text(caption[:4090], parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+    await send_pincode_followup(update.message, product_id, product["title"], user_pin)
 
 
 async def list_products_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -874,11 +900,44 @@ async def cleartrack_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ---------------------------------------------------------
 
 async def handle_url_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Detect when a user pastes a product link from any of the 6 supported platforms."""
+    """Handle pending custom PIN replies or detect pasted product links."""
     if not update.message or not update.message.text:
         return
 
     raw_text = update.message.text.strip()
+    user = update.effective_user
+
+    # Check if user is replying to a Custom PIN prompt for a specific product
+    awaiting = context.user_data.get("awaiting_custom_pin")
+    if awaiting and user:
+        if raw_text.lower() == "cancel":
+            context.user_data.pop("awaiting_custom_pin", None)
+            await update.message.reply_text("❌ Custom PIN update cancelled. Keeping the existing PIN.", parse_mode=ParseMode.HTML)
+            return
+        if product_service.detect_platform(raw_text) != "Unknown":
+            # User pasted a new product link instead; clear custom PIN prompt and proceed normally
+            context.user_data.pop("awaiting_custom_pin", None)
+        elif not re.match(r"^\d{6}$", raw_text):
+            await update.message.reply_text(
+                "❌ <b>Invalid PIN code!</b>\n\n"
+                "Please enter a valid <b>6-digit</b> Indian PIN code (e.g. <code>121002</code>), or type <code>cancel</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        else:
+            prod_id = awaiting["product_id"]
+            updated = database.update_product_pincode(prod_id, raw_text, user_id=user.id)
+            context.user_data.pop("awaiting_custom_pin", None)
+            if updated:
+                await update.message.reply_text(
+                    f"✅ <b>Custom Delivery PIN set to <code>{raw_text}</code> for this product!</b>\n"
+                    f"All future price, stock, seller & offer checks for this item will use PIN <code>{raw_text}</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await update.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
+            return
+
     platform = product_service.detect_platform(raw_text)
     if platform == "Unknown":
         return
@@ -1062,6 +1121,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             except Exception:
                 await query.message.reply_text(confirm, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
 
+        await send_pincode_followup(query.message, product_id, product["title"], user_pin)
+
     elif data.startswith("set_"):
         rest = data[len("set_"):]
         try:
@@ -1121,6 +1182,50 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 await query.edit_message_text(confirm, parse_mode=ParseMode.HTML)
             except Exception:
                 await query.message.reply_text(confirm, parse_mode=ParseMode.HTML)
+
+        await send_pincode_followup(query.message, product_id, product["title"], user_pin)
+
+    elif data.startswith("prodpin_"):
+        rest = data[len("prodpin_"):]
+        try:
+            prod_id_str, choice = rest.rsplit("_", 1)
+            product_id = int(prod_id_str)
+        except ValueError:
+            return
+
+        if choice == "custom":
+            context.user_data["awaiting_custom_pin"] = {
+                "product_id": product_id,
+                "user_id": query.from_user.id,
+            }
+            await query.message.reply_text(
+                "✏️ <b>Enter Custom Delivery PIN Code</b>\n\n"
+                "Please reply with your <b>6-digit PIN code</b> (e.g. <code>121002</code>) for this product, "
+                "or type <code>cancel</code> to keep the current PIN.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=ForceReply(selective=True, input_field_placeholder="Enter 6-digit PIN (e.g. 121002)"),
+            )
+            return
+
+        if not re.match(r"^\d{6}$", choice):
+            return
+
+        updated = database.update_product_pincode(product_id, choice, user_id=query.from_user.id)
+        if context.user_data.get("awaiting_custom_pin", {}).get("product_id") == product_id:
+            context.user_data.pop("awaiting_custom_pin", None)
+
+        if updated:
+            confirm_pin = (
+                f"✅ <b>Delivery PIN set to <code>{choice}</code> for this product!</b>\n"
+                f"All future price, stock, seller & offer checks for this item will use PIN <code>{choice}</code>."
+            )
+        else:
+            confirm_pin = "❌ Product is no longer in your tracking list."
+
+        try:
+            await query.edit_message_text(confirm_pin, parse_mode=ParseMode.HTML)
+        except Exception:
+            await query.message.reply_text(confirm_pin, parse_mode=ParseMode.HTML)
 
     elif data.startswith("offers_"):
         try:

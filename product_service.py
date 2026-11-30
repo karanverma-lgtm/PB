@@ -16,6 +16,8 @@ Uses curl_cffi for realistic browser TLS fingerprinting, location cookies,
 and robust selector cascading to reliably extract live prices, titles, images, and item IDs.
 """
 
+from __future__ import annotations
+
 import json
 import re
 import time

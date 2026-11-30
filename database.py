@@ -464,6 +464,33 @@ def update_product_price(product_id: int, new_price: float) -> None:
         conn.commit()
 
 
+def update_product_pincode(product_id: int, pincode: str, user_id: Optional[int] = None) -> bool:
+    """Update delivery pincode for a specific active tracked product."""
+    pin = str(pincode).strip()
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        if user_id is not None:
+            cursor.execute(
+                """
+                UPDATE tracked_products
+                SET pincode = ?, last_checked_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND user_id = ? AND is_active = 1
+                """,
+                (pin, product_id, user_id),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE tracked_products
+                SET pincode = ?, last_checked_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND is_active = 1
+                """,
+                (pin, product_id),
+            )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
 def mark_product_triggered(product_id: int, drop_price: float) -> None:
     """Mark a product alert as triggered so user is not repeatedly spammed."""
     with get_db_connection() as conn:
