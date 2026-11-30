@@ -460,7 +460,7 @@ def resolve_amazon_short_url(target: str) -> str:
     except Exception as e:
         logger.debug(f"urllib short url check failed: {e}")
 
-    # Method 3: Fallback with allow_redirects=True
+    # Method 3: Fallback with allow_redirects=True + HTML canonical/dp inspection
     try:
         r = requests.get(
             clean,
@@ -469,10 +469,22 @@ def resolve_amazon_short_url(target: str) -> str:
             allow_redirects=True,
             timeout=12,
         )
-        if r.url and r.url != clean:
+        if r.url and r.url != clean and "amazon." in r.url.lower():
             return r.url
+        if r.status_code == 200 and r.text:
+            m_dp = re.search(r"https?://(?:www\.)?amazon\.[a-z.]+/(?:[^\"'\s>]+/)?(?:dp|gp/product)/[A-Z0-9]{10}", r.text, re.IGNORECASE)
+            if m_dp:
+                return m_dp.group(0)
     except Exception as e:
         logger.debug(f"curl_cffi full redirect failed: {e}")
+
+    # Method 4: Camoufox stealth fallback if short link is gated on datacenter IPs
+    if CAMOUFOX_AVAILABLE:
+        cam_html = fetch_page_with_camoufox(clean)
+        if cam_html:
+            m_dp = re.search(r"https?://(?:www\.)?amazon\.[a-z.]+/(?:[^\"'\s>]+/)?(?:dp|gp/product)/[A-Z0-9]{10}", cam_html, re.IGNORECASE)
+            if m_dp:
+                return m_dp.group(0)
 
     return clean
 
@@ -678,7 +690,6 @@ def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Opt
         canonical_url = f"https://www.{domain}/dp/{asin}"
         mobile_url = f"https://www.{domain}/gp/aw/d/{asin}"
 
-        res = None
         # 1. Primary: Try desktop and mobile endpoints with fast TLS browser impersonations
         fetch_attempts = [
             (canonical_url, "chrome124", AMAZON_HEADERS),
@@ -694,20 +705,16 @@ def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Opt
                     if "api-services-support@amazon.com" in r.text or "validateCaptcha" in r.text:
                         logger.warning(f"Amazon CAPTCHA on {target_url} ({imp}), trying next profile...")
                         continue
-                    res = r
-                    break
+                    soup = BeautifulSoup(r.text, "html.parser")
+                    parsed = parse_amazon_soup(soup, asin, canonical_url, pincode=pincode)
+                    if parsed:
+                        return parsed
+                    logger.debug(f"Amazon soft-block/incomplete HTML on {target_url} ({imp}), trying next profile...")
                 elif r.status_code in [429, 503]:
                     time.sleep(1.0)
             except Exception as req_err:
                 logger.debug(f"Attempt failed for {target_url} ({imp}): {req_err}")
                 time.sleep(0.5)
-
-        # Parse with BeautifulSoup if curl_cffi succeeded
-        if res and res.status_code == 200:
-            soup = BeautifulSoup(res.text, "html.parser")
-            parsed = parse_amazon_soup(soup, asin, canonical_url, pincode=pincode)
-            if parsed:
-                return parsed
 
         # 2. Automated Secondary Fallback: Camoufox stealth browser (bypasses WAF & solves challenges)
         if CAMOUFOX_AVAILABLE:
