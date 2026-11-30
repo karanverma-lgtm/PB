@@ -42,7 +42,7 @@ import product_service
 # Load environment variables
 load_dotenv()
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 3600))
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 900))
 RESTOCK_ONLY_TARGET = 999999999.0
 DEFAULT_PRODUCT_PINCODES = ("121002", "125103", "127021")
 
@@ -2139,7 +2139,7 @@ def main() -> None:
     # Direct message handler (Auto-detects when a product link is pasted)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url_message))
 
-    # Background Job: Configurable polling interval (default: 3600s / 1 hour)
+    # Background Job: Configurable polling interval (default: 900s / 15 minutes)
     poll_interval = CHECK_INTERVAL
     if app.job_queue:
         app.job_queue.run_repeating(
