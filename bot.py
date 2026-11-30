@@ -360,16 +360,21 @@ async def send_pincode_followup(message, product_id: int, product_title: str, cu
 
 
 async def run_multi_pincode_check_and_reply(message, prod_row: dict, pins: list[str]) -> dict[str, Any]:
-    """Fetch live availability across all selected PINs, persist status, and reply with ALL/SOME/NONE summary."""
+    """Fetch live availability sequentially across all selected PINs (avoiding burst blocks), persist status, and reply."""
     product_id = prod_row["id"]
     loading = await message.reply_text(
         f"🔍 Checking live availability across <b>{len(pins)}</b> PIN code(s): <code>{', '.join(pins)}</code>...",
         parse_mode=ParseMode.HTML,
     )
-    results = await asyncio.gather(
-        *(run_blocking(product_service.fetch_product, prod_row["url"], p) for p in pins)
-    )
-    pin_results = dict(zip(pins, results))
+    pin_results: dict[str, Optional[dict]] = {}
+    for idx, p in enumerate(pins):
+        if idx > 0:
+            await asyncio.sleep(1.2)
+        res = await run_blocking(product_service.fetch_product, prod_row["url"], p)
+        if not res:
+            await asyncio.sleep(1.0)
+            res = await run_blocking(product_service.fetch_product, prod_row["url"], p)
+        pin_results[p] = res
     summary = summarize_multi_pincode(pin_results, prod_row.get("currency", "₹"))
     if summary["pin_status"]:
         database.update_product_pincode_status(product_id, summary["pin_status"])
@@ -484,26 +489,29 @@ def summarize_multi_pincode(pin_results: dict[str, dict | None], currency: str =
             if best_data is None:
                 best_data = data
 
+    total_pins = len(pin_results)
     total_checked = len(in_stock_pins) + len(oos_pins)
     if total_checked == 0:
         tier = "unknown"
         banner = "⚠️ <b>COULD NOT VERIFY PIN CODE AVAILABILITY</b>"
         summary_line = "Please try again shortly."
-    elif len(in_stock_pins) == total_checked:
+    elif len(in_stock_pins) == total_pins and not failed_pins:
         tier = "all"
         banner = "🟢🎉 <b>AVAILABLE ON ALL PIN CODES!</b> 🎉🟢"
-        summary_line = f"✅ In Stock on all <b>{total_checked}/{total_checked}</b> selected PIN code(s)."
+        summary_line = f"✅ In Stock on all <b>{total_pins}/{total_pins}</b> selected PIN code(s)."
     elif len(in_stock_pins) > 0:
         tier = "some"
         banner = "🟡📦 <b>AVAILABLE ON SOME PIN CODES!</b> 📦🟡"
-        summary_line = (
-            f"✅ In Stock on <b>{len(in_stock_pins)}/{total_checked}</b> PIN(s): <code>{', '.join(in_stock_pins)}</code>\n"
-            f"❌ Out of Stock on: <code>{', '.join(oos_pins)}</code>"
-        )
+        parts = [f"✅ In Stock on <b>{len(in_stock_pins)}/{total_pins}</b> PIN(s): <code>{', '.join(in_stock_pins)}</code>"]
+        if oos_pins:
+            parts.append(f"❌ Out of Stock on: <code>{', '.join(oos_pins)}</code>")
+        if failed_pins:
+            parts.append(f"⚠️ Could not verify: <code>{', '.join(failed_pins)}</code>")
+        summary_line = "\n".join(parts)
     else:
         tier = "none"
         banner = "🔴🚨 <b>OUT OF STOCK ON ALL PIN CODES!</b> 🚨🔴"
-        summary_line = f"❌ Currently Out of Stock on all <b>{total_checked}/{total_checked}</b> selected PIN code(s)."
+        summary_line = f"❌ Currently Out of Stock on all <b>{total_checked}/{total_pins}</b> verified PIN code(s)."
 
     return {
         "tier": tier,
