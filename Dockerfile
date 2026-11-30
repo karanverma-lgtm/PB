@@ -37,6 +37,9 @@ RUN pip install --no-cache-dir -r requirements.txt && (python -m camoufox fetch 
 # Copy application source code
 COPY . .
 
-# Run the bot
+# Expose Admin Dashboard HTTP port (Railway sets PORT dynamically)
+EXPOSE 8080
+
+# Run the bot (and embedded Admin Webapp)
 CMD ["python", "bot.py"]
 

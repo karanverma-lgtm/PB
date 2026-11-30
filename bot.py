@@ -2113,6 +2113,13 @@ def main() -> None:
     database.init_db()
     logger.info("Price Tracker Database initialized successfully with WAL mode.")
 
+    # Start embedded Admin Web Dashboard on $PORT (shares SQLite WAL DB on Railway)
+    try:
+        import admin_web
+        admin_web.start_admin_server()
+    except Exception as web_err:
+        logger.warning(f"Admin Webapp skipped: {web_err}")
+
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     # Commands

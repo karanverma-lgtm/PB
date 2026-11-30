@@ -626,3 +626,167 @@ def clear_user_products(user_id: int) -> int:
         )
         conn.commit()
         return cursor.rowcount
+
+
+# ---------------------------------------------------------
+# Admin Dashboard Queries & Analytics
+# ---------------------------------------------------------
+
+def reactivate_tracked_product(product_id: int) -> bool:
+    """Reactivate a previously stopped or triggered tracked product."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE tracked_products SET is_active = 1, triggered_at = NULL WHERE id = ?",
+            (product_id,),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def get_all_tracked_products_admin(
+    status: str = "all",
+    platform: str = "all",
+    search: str = "",
+    user_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Retrieve tracked products across all users with optional filters for the admin dashboard."""
+    clauses = []
+    params: List[Any] = []
+
+    if status == "active":
+        clauses.append("is_active = 1")
+    elif status == "triggered":
+        clauses.append("triggered_at IS NOT NULL")
+    elif status == "inactive":
+        clauses.append("is_active = 0")
+
+    if platform and platform.lower() != "all":
+        clauses.append("LOWER(platform) = LOWER(?)")
+        params.append(platform)
+
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(int(user_id))
+
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        clauses.append("(title LIKE ? OR asin LIKE ? OR pincode LIKE ? OR CAST(user_id AS TEXT) LIKE ?)")
+        params.extend([q, q, q, q])
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"""
+            SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
+                   target_price, initial_price, current_price, lowest_price, currency, pincode,
+                   COALESCE(is_in_stock, 1) AS is_in_stock,
+                   COALESCE(offers, '[]') AS offers,
+                   COALESCE(pincode_status, '{{}}') AS pincode_status,
+                   created_at, last_checked_at, is_active, triggered_at
+            FROM tracked_products
+            {where_sql}
+            ORDER BY is_active DESC, created_at DESC
+            LIMIT 500
+            """,
+            params,
+        )
+        return [_decode_product_row(row) for row in cursor.fetchall()]
+
+
+def get_all_users_summary() -> List[Dict[str, Any]]:
+    """Return per-user tracking summary and default pincode."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT
+                tp.user_id,
+                COALESCE(us.pincode, '110001') AS default_pincode,
+                COUNT(*) AS total_products,
+                SUM(CASE WHEN tp.is_active = 1 THEN 1 ELSE 0 END) AS active_products,
+                SUM(CASE WHEN tp.triggered_at IS NOT NULL THEN 1 ELSE 0 END) AS triggered_alerts,
+                MAX(tp.created_at) AS last_tracked_at
+            FROM tracked_products tp
+            LEFT JOIN user_settings us ON us.user_id = tp.user_id
+            GROUP BY tp.user_id
+            ORDER BY active_products DESC, total_products DESC
+            """
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def get_admin_stats() -> Dict[str, Any]:
+    """Compute high-level analytics for the admin dashboard."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT
+                COUNT(*) AS total_items,
+                SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active_items,
+                SUM(CASE WHEN triggered_at IS NOT NULL THEN 1 ELSE 0 END) AS triggered_items,
+                SUM(CASE WHEN is_active = 1 AND COALESCE(is_in_stock, 1) = 1 THEN 1 ELSE 0 END) AS in_stock_active,
+                SUM(CASE WHEN is_active = 1 AND COALESCE(is_in_stock, 1) = 0 THEN 1 ELSE 0 END) AS oos_active,
+                COUNT(DISTINCT user_id) AS total_users
+            FROM tracked_products
+            """
+        )
+        summary = dict(cursor.fetchone() or {})
+        for k in ("total_items", "active_items", "triggered_items", "in_stock_active", "oos_active", "total_users"):
+            summary[k] = int(summary.get(k) or 0)
+
+        # Platform breakdown (active vs total)
+        cursor.execute(
+            """
+            SELECT platform,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active
+            FROM tracked_products
+            GROUP BY platform
+            ORDER BY active DESC, total DESC
+            """
+        )
+        platforms = [dict(r) for r in cursor.fetchall()]
+
+        # Top tracked PIN codes & potential savings across active items
+        cursor.execute(
+            """
+            SELECT pincode, initial_price, target_price, current_price
+            FROM tracked_products
+            WHERE is_active = 1
+            """
+        )
+        pin_counts: Dict[str, int] = {}
+        potential_savings = 0.0
+        for r in cursor.fetchall():
+            for pin in parse_pincodes(r["pincode"]):
+                pin_counts[pin] = pin_counts.get(pin, 0) + 1
+            tp = r["target_price"] or 0.0
+            cp = r["current_price"] or 0.0
+            if 0 < tp < 999999990 and cp > tp:
+                potential_savings += (cp - tp)
+
+        top_pincodes = sorted(pin_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
+
+        # Recent triggered alerts
+        cursor.execute(
+            """
+            SELECT id, user_id, platform, title, current_price, target_price, currency, triggered_at, url
+            FROM tracked_products
+            WHERE triggered_at IS NOT NULL
+            ORDER BY triggered_at DESC
+            LIMIT 10
+            """
+        )
+        recent_triggers = [dict(r) for r in cursor.fetchall()]
+
+        return {
+            **summary,
+            "potential_savings": round(potential_savings, 2),
+            "platforms": platforms,
+            "top_pincodes": [{"pincode": k, "count": v} for k, v in top_pincodes],
+            "recent_triggers": recent_triggers,
+            "db_file": DB_FILE,
+        }
