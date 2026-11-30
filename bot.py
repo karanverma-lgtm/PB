@@ -534,6 +534,8 @@ def summarize_multi_pincode(pin_results: dict[str, dict | None], currency: str =
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send welcome message and guide the user on how to track products."""
     user = update.effective_user
+    if user:
+        database.upsert_user_profile(user.id, getattr(user, "username", "") or "", user.first_name or "")
     name = html.escape(user.first_name) if user and user.first_name else "Shopper"
     user_pin = database.get_user_pincode(user.id) if user else "110001"
 
@@ -690,6 +692,8 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     """Track a product from any of the 6 platforms at a specified target price."""
     user = update.effective_user
     chat_id = update.effective_chat.id
+    if user:
+        database.upsert_user_profile(user.id, getattr(user, "username", "") or "", user.first_name or "")
 
     if not context.args or len(context.args) < 2:
         await update.message.reply_text(
@@ -729,7 +733,7 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     loading_msg = await update.message.reply_text(f"🔍 Fetching details for PIN <code>{user_pin}</code>... Please wait a moment.", parse_mode=ParseMode.HTML)
 
     # Run scraper in thread pool to prevent blocking asyncio event loop
-    product = await run_blocking(product_service.fetch_product, url, user_pin)
+    product = await run_blocking(product_service.fetch_product, url, user_pin, True)
     if not product:
         await loading_msg.edit_text(
             "❌ <b>Could not extract details from this link.</b>\n\n"
@@ -745,6 +749,18 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     currency = product.get("currency", "₹")
     platform = product["platform"]
     in_stock = product.get("in_stock", True)
+
+    allowed, active_cnt, max_allowed, plan_name = database.can_user_track_more(
+        user.id, item_id=product["item_id"], platform=platform
+    )
+    if not allowed:
+        await loading_msg.edit_text(
+            f"🚫 <b>Tracking Limit Reached ({active_cnt}/{max_allowed})</b>\n\n"
+            f"Your <b>{plan_name.upper()}</b> plan allows up to <b>{max_allowed}</b> active tracked products.\n"
+            f"Stop tracking an older item via <code>/mytracks</code> or ask the admin to upgrade your account to <b>VIP</b>!",
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     if in_stock and curr_price > 0 and target_price >= curr_price:
         await loading_msg.edit_text(
@@ -772,6 +788,7 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         pincode=user_pin,
         is_in_stock=in_stock,
         offers=product.get("offers"),
+        sellers=product.get("sellers"),
     )
 
     title_escaped = html.escape(product["title"][:75])
@@ -1157,6 +1174,8 @@ async def handle_url_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     raw_text = update.message.text.strip()
     user = update.effective_user
+    if user:
+        database.upsert_user_profile(user.id, getattr(user, "username", "") or "", user.first_name or "")
 
     # 1. Check if user is replying to a Custom PIN Count prompt
     awaiting_count = context.user_data.get("awaiting_pin_count")
@@ -1373,6 +1392,23 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await query.message.reply_text("❌ Session expired. Please re-paste the product link.")
             return
 
+        database.upsert_user_profile(
+            query.from_user.id,
+            getattr(query.from_user, "username", "") or "",
+            query.from_user.first_name or "",
+        )
+        allowed, active_cnt, max_allowed, plan_name = database.can_user_track_more(
+            query.from_user.id, item_id=product["item_id"], platform=product["platform"]
+        )
+        if not allowed:
+            await query.message.reply_text(
+                f"🚫 <b>Tracking Limit Reached ({active_cnt}/{max_allowed})</b>\n\n"
+                f"Your <b>{plan_name.upper()}</b> plan allows up to <b>{max_allowed}</b> active tracked products.\n"
+                f"Remove an item via <code>/mytracks</code> or contact admin to upgrade to <b>VIP</b>!",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
         user_pin = database.get_user_pincode(query.from_user.id)
         # Add to tracked products with restock-only sentinel and is_in_stock=False
         product_id = database.add_tracked_product(
@@ -1389,6 +1425,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             pincode=user_pin,
             is_in_stock=False,
             offers=product.get("offers"),
+            sellers=product.get("sellers"),
         )
 
         title_escaped = html.escape(product["title"][:70])
@@ -1446,6 +1483,23 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await query.message.reply_text("❌ Session expired. Please re-paste the product link.")
             return
 
+        database.upsert_user_profile(
+            query.from_user.id,
+            getattr(query.from_user, "username", "") or "",
+            query.from_user.first_name or "",
+        )
+        allowed, active_cnt, max_allowed, plan_name = database.can_user_track_more(
+            query.from_user.id, item_id=product["item_id"], platform=product["platform"]
+        )
+        if not allowed:
+            await query.message.reply_text(
+                f"🚫 <b>Tracking Limit Reached ({active_cnt}/{max_allowed})</b>\n\n"
+                f"Your <b>{plan_name.upper()}</b> plan allows up to <b>{max_allowed}</b> active tracked products.\n"
+                f"Remove an item via <code>/mytracks</code> or contact admin to upgrade to <b>VIP</b>!",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
         user_pin = database.get_user_pincode(query.from_user.id)
         product_id = database.add_tracked_product(
             user_id=query.from_user.id,
@@ -1461,6 +1515,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             pincode=user_pin,
             is_in_stock=product.get("in_stock", True),
             offers=product.get("offers"),
+            sellers=product.get("sellers"),
         )
 
         title_escaped = html.escape(product["title"][:70])
@@ -1720,8 +1775,15 @@ async def send_alert_safely(
     text: str,
     image_url: Optional[str],
     reply_markup: InlineKeyboardMarkup,
+    alert_type: str = "info",
+    product_id: Optional[int] = None,
+    platform: str = "",
+    title: str = "",
 ) -> bool:
-    """Send alert message/photo to chat handling Telegram flood control and blocked bot events."""
+    """Send alert message/photo to chat, handling flood control/blocks and logging delivery."""
+    preview = " ".join(re.sub(r"<[^>]+>", "", text).split())[:220]
+    ok = False
+    err_msg = ""
     try:
         if image_url:
             await context.bot.send_photo(
@@ -1738,23 +1800,23 @@ async def send_alert_safely(
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
             )
-        return True
+        ok = True
     except RetryAfter as flood_err:
         logger.warning(f"Telegram FloodControl: Waiting {flood_err.retry_after}s...")
         await asyncio.sleep(flood_err.retry_after + 1.0)
         try:
             await context.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
-            return True
-        except Forbidden:
+            ok = True
+        except Forbidden as exc:
+            err_msg = f"Forbidden: {exc}"
             logger.warning(f"Bot was blocked by chat {chat_id}. Deactivating alerts for user {user_id}.")
             database.clear_user_products(user_id)
-            return False
-        except Exception:
-            return False
-    except Forbidden:
+        except Exception as exc:
+            err_msg = str(exc)
+    except Forbidden as exc:
+        err_msg = f"Forbidden: {exc}"
         logger.warning(f"Bot was blocked by chat {chat_id}. Deactivating alerts for user {user_id}.")
         database.clear_user_products(user_id)
-        return False
     except Exception as e:
         logger.debug(f"Photo dispatch failed ({e}), falling back to text: {e}")
         try:
@@ -1764,21 +1826,55 @@ async def send_alert_safely(
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
             )
-            return True
-        except Forbidden:
+            ok = True
+        except Forbidden as exc:
+            err_msg = f"Forbidden: {exc}"
             logger.warning(f"Bot was blocked by chat {chat_id}. Deactivating alerts for user {user_id}.")
             database.clear_user_products(user_id)
-            return False
         except Exception as text_e:
+            err_msg = str(text_e)
             logger.error(f"Failed to dispatch text update to chat {chat_id}: {text_e}")
-            return False
+
+    database.log_alert(
+        user_id=user_id,
+        product_id=product_id,
+        alert_type=alert_type,
+        platform=platform,
+        title=title,
+        message_preview=preview,
+        delivery_status="sent" if ok else "failed",
+        error_text=err_msg,
+    )
+    return ok
 
 
 async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Background worker that polls active tracked products for price drops, stock changes,
-    multi-pincode availability, and offer updates.
+    multi-pincode availability, and offer updates. Respects runtime pause & interval settings.
     """
+    runtime_settings = database.get_all_settings()
+    try:
+        desired_interval = max(60, int(runtime_settings.get("check_interval") or CHECK_INTERVAL))
+    except (TypeError, ValueError):
+        desired_interval = CHECK_INTERVAL
+
+    current_job = getattr(context, "job", None)
+    if current_job and getattr(context, "job_queue", None) and current_job.data != desired_interval:
+        logger.info(f"Runtime CHECK_INTERVAL changed ({current_job.data}s -> {desired_interval}s). Rescheduling background job.")
+        context.job_queue.run_repeating(
+            check_prices_job,
+            interval=desired_interval,
+            first=desired_interval,
+            data=desired_interval,
+            job_kwargs={"max_instances": 1, "coalesce": True},
+        )
+        current_job.schedule_removal()
+
+    if str(runtime_settings.get("polling_paused", "0")).strip() in ("1", "true", "True", "yes"):
+        logger.info("Background polling is currently PAUSED via Admin Dashboard runtime settings.")
+        return
+
     products = database.get_all_active_products()
     if not products:
         return
@@ -1871,7 +1967,10 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                         InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}"),
                     ],
                 ])
-                sent = await send_alert_safely(context, chat_id, user_id, multi_text, image_url, multi_kb)
+                sent = await send_alert_safely(
+                    context, chat_id, user_id, multi_text, image_url, multi_kb,
+                    alert_type="multi_pin", product_id=product_id, platform=platform, title=title,
+                )
                 if not sent:
                     continue
                 await asyncio.sleep(0.5)
@@ -1880,6 +1979,9 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 continue
 
             database.update_product_price(product_id, new_price)
+            database.record_price_history(product_id, new_price, is_in_stock=True)
+            if prod_data.get("sellers"):
+                database.update_product_sellers(product_id, prod_data["sellers"])
             pins_display = ", ".join(summary["in_stock_pins"])
 
             if not is_restock_only(target_price) and new_price <= target_price:
@@ -1904,7 +2006,10 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     [InlineKeyboardButton(f"🛒 Buy Now on {platform}", url=prod_url)],
                     [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")],
                 ])
-                await send_alert_safely(context, chat_id, user_id, update_text, image_url, reply_markup)
+                await send_alert_safely(
+                    context, chat_id, user_id, update_text, image_url, reply_markup,
+                    alert_type="price_drop", product_id=product_id, platform=platform, title=title,
+                )
                 await asyncio.sleep(0.5)
             elif offers_changed:
                 database.update_product_offers(product_id, clean_curr_offers)
@@ -1927,7 +2032,10 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     f"━━━━━━━━━━━━━━━━━━━\n"
                     f"🔥 Check out the deal before the offer expires!"
                 )
-                await send_alert_safely(context, chat_id, user_id, offer_text, image_url, offer_kb)
+                await send_alert_safely(
+                    context, chat_id, user_id, offer_text, image_url, offer_kb,
+                    alert_type="offer_change", product_id=product_id, platform=platform, title=title,
+                )
                 await asyncio.sleep(0.5)
             elif clean_prev_offers and not clean_curr_offers:
                 database.update_product_offers(product_id, [])
@@ -1981,15 +2089,21 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
             ]
             reply_markup = InlineKeyboardMarkup(keyboard)
-            await send_alert_safely(context, chat_id, user_id, oos_text, image_url, reply_markup)
+            await send_alert_safely(
+                context, chat_id, user_id, oos_text, image_url, reply_markup,
+                alert_type="out_of_stock", product_id=product_id, platform=platform, title=title,
+            )
             await asyncio.sleep(0.5)
             continue
 
         elif prev_stock == 0 and curr_stock is True:
             database.update_product_stock_status(product_id, is_in_stock=True, current_price=new_price)
+            database.record_price_history(product_id, new_price, is_in_stock=True)
             database.update_product_pincode_status(product_id, {pin: True})
             if clean_curr_offers:
                 database.update_product_offers(product_id, clean_curr_offers)
+            if prod_data.get("sellers"):
+                database.update_product_sellers(product_id, prod_data["sellers"])
             logger.info(f"Restock Alert: #{product_id} on {platform} is BACK IN STOCK (Price: {new_price})")
 
             restock_only = is_restock_only(target_price)
@@ -2015,7 +2129,10 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
             ]
             reply_markup = InlineKeyboardMarkup(keyboard)
-            sent = await send_alert_safely(context, chat_id, user_id, restock_text, image_url, reply_markup)
+            sent = await send_alert_safely(
+                context, chat_id, user_id, restock_text, image_url, reply_markup,
+                alert_type="restock", product_id=product_id, platform=platform, title=title,
+            )
             if sent and (restock_only or (new_price > 0 and new_price <= target_price)):
                 database.mark_product_triggered(product_id, new_price)
             await asyncio.sleep(0.5)
@@ -2028,6 +2145,9 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
 
         database.update_product_price(product_id, new_price)
+        database.record_price_history(product_id, new_price, is_in_stock=True)
+        if prod_data.get("sellers"):
+            database.update_product_sellers(product_id, prod_data["sellers"])
 
         keyboard = [
             [InlineKeyboardButton(f"🛒 {'Buy Now on' if (not is_restock_only(target_price) and new_price <= target_price) else 'View on'} {platform}", url=prod_url)],
@@ -2063,7 +2183,10 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"━━━━━━━━━━━━━━━━━━━\n"
                 f"⚡ Target price reached! Click below to buy or stop tracking."
             )
-            await send_alert_safely(context, chat_id, user_id, update_text, image_url, reply_markup)
+            await send_alert_safely(
+                context, chat_id, user_id, update_text, image_url, reply_markup,
+                alert_type="price_drop", product_id=product_id, platform=platform, title=title,
+            )
             await asyncio.sleep(0.5)
 
         elif offers_changed:
@@ -2091,7 +2214,10 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"━━━━━━━━━━━━━━━━━━━\n"
                 f"🔥 Check out the deal before the offer expires!"
             )
-            await send_alert_safely(context, chat_id, user_id, offer_text, image_url, InlineKeyboardMarkup(offer_kb))
+            await send_alert_safely(
+                context, chat_id, user_id, offer_text, image_url, InlineKeyboardMarkup(offer_kb),
+                alert_type="offer_change", product_id=product_id, platform=platform, title=title,
+            )
             await asyncio.sleep(0.5)
 
         else:
@@ -2147,12 +2273,16 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url_message))
 
     # Background Job: Configurable polling interval (default: 900s / 15 minutes)
-    poll_interval = CHECK_INTERVAL
+    try:
+        poll_interval = max(60, int(database.get_setting("check_interval", str(CHECK_INTERVAL)) or CHECK_INTERVAL))
+    except (TypeError, ValueError):
+        poll_interval = CHECK_INTERVAL
     if app.job_queue:
         app.job_queue.run_repeating(
             check_prices_job,
             interval=poll_interval,
             first=15,
+            data=poll_interval,
             job_kwargs={"max_instances": 1, "coalesce": True},
         )
         logger.info(f"Price drop background job registered ({poll_interval}s interval - every {format_interval(poll_interval)}).")

@@ -70,12 +70,74 @@ def init_db() -> None:
             """
         )
 
-        # User preferences and delivery pincode settings
+        # User preferences, identity, and plan settings
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS user_settings (
                 user_id INTEGER PRIMARY KEY,
                 pincode TEXT DEFAULT '110001',
+                username TEXT DEFAULT '',
+                first_name TEXT DEFAULT '',
+                plan TEXT DEFAULT 'free',
+                max_products INTEGER DEFAULT 5,
+                tags TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        # Price & stock snapshot history for trend charts
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS price_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                price REAL NOT NULL,
+                is_in_stock INTEGER DEFAULT 1,
+                recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        # Sent / failed alert delivery logs
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS alert_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                product_id INTEGER,
+                alert_type TEXT DEFAULT 'info',
+                platform TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                message_preview TEXT DEFAULT '',
+                delivery_status TEXT DEFAULT 'sent',
+                error_text TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        # Per-platform scraper telemetry and error logs
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scraper_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT NOT NULL,
+                url TEXT DEFAULT '',
+                success INTEGER DEFAULT 1,
+                duration_ms INTEGER DEFAULT 0,
+                error_message TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        # Runtime settings controlled from the Admin Dashboard
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -95,6 +157,7 @@ def init_db() -> None:
                 image_url TEXT,
                 is_in_stock INTEGER DEFAULT 1,
                 offers TEXT DEFAULT '[]',
+                sellers TEXT DEFAULT '[]',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -140,6 +203,27 @@ def init_db() -> None:
             except Exception:
                 pass
 
+        if "sellers" not in columns:
+            try:
+                cursor.execute("ALTER TABLE tracked_products ADD COLUMN sellers TEXT DEFAULT '[]'")
+            except Exception:
+                pass
+
+        cursor.execute("PRAGMA table_info(user_settings)")
+        us_columns = [row["name"] for row in cursor.fetchall()]
+        for col_name, col_type in (
+            ("username", "TEXT DEFAULT ''"),
+            ("first_name", "TEXT DEFAULT ''"),
+            ("plan", "TEXT DEFAULT 'free'"),
+            ("max_products", "INTEGER DEFAULT 5"),
+            ("tags", "TEXT DEFAULT ''"),
+        ):
+            if col_name not in us_columns:
+                try:
+                    cursor.execute(f"ALTER TABLE user_settings ADD COLUMN {col_name} {col_type}")
+                except Exception:
+                    pass
+
         cursor.execute("PRAGMA table_info(pending_products)")
         pending_columns = [row["name"] for row in cursor.fetchall()]
         if "is_in_stock" not in pending_columns:
@@ -154,12 +238,40 @@ def init_db() -> None:
             except Exception:
                 pass
 
+        if "sellers" not in pending_columns:
+            try:
+                cursor.execute("ALTER TABLE pending_products ADD COLUMN sellers TEXT DEFAULT '[]'")
+            except Exception:
+                pass
+
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_products_active ON tracked_products (is_active)"
         )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_products_user ON tracked_products (user_id, is_active)"
         )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_price_history_prod ON price_history (product_id, recorded_at)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alert_logs_created ON alert_logs (created_at DESC)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scraper_logs_platform ON scraper_logs (platform, created_at DESC)"
+        )
+
+        # Seed default runtime settings if absent
+        default_interval = str(os.getenv("CHECK_INTERVAL", "900"))
+        for k, v in (
+            ("check_interval", default_interval),
+            ("polling_paused", "0"),
+            ("free_plan_limit", "5"),
+        ):
+            cursor.execute(
+                "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+                (k, v),
+            )
+
         # Prune stale pending button sessions older than 7 days
         cursor.execute("DELETE FROM pending_products WHERE updated_at < datetime('now', '-7 days')")
         conn.commit()
@@ -172,14 +284,15 @@ def save_pending_product(product: Dict[str, Any]) -> None:
     try:
         is_in_stock = 1 if product.get("in_stock", True) else 0
         offers_json = json.dumps(product.get("offers") or [], ensure_ascii=False)
+        sellers_json = json.dumps(product.get("sellers") or [], ensure_ascii=False)
         with get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
                 INSERT INTO pending_products (
-                    item_id, platform, platform_badge, title, price, currency, url, image_url, is_in_stock, offers, updated_at
+                    item_id, platform, platform_badge, title, price, currency, url, image_url, is_in_stock, offers, sellers, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(item_id) DO UPDATE SET
                     platform = excluded.platform,
                     platform_badge = excluded.platform_badge,
@@ -190,6 +303,7 @@ def save_pending_product(product: Dict[str, Any]) -> None:
                     image_url = excluded.image_url,
                     is_in_stock = excluded.is_in_stock,
                     offers = excluded.offers,
+                    sellers = excluded.sellers,
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (
@@ -203,6 +317,7 @@ def save_pending_product(product: Dict[str, Any]) -> None:
                     product.get("image_url"),
                     is_in_stock,
                     offers_json,
+                    sellers_json,
                 ),
             )
             conn.commit()
@@ -219,7 +334,8 @@ def get_pending_product(item_id: str) -> Optional[Dict[str, Any]]:
                 """
                 SELECT item_id, platform, platform_badge, title, price, currency, url, image_url,
                        COALESCE(is_in_stock, 1) AS is_in_stock,
-                       COALESCE(offers, '[]') AS offers
+                       COALESCE(offers, '[]') AS offers,
+                       COALESCE(sellers, '[]') AS sellers
                 FROM pending_products
                 WHERE item_id = ?
                 """,
@@ -234,6 +350,11 @@ def get_pending_product(item_id: str) -> Optional[Dict[str, Any]]:
                     res["offers"] = parsed_offers if isinstance(parsed_offers, list) else []
                 except Exception:
                     res["offers"] = []
+                try:
+                    parsed_sellers = json.loads(res.get("sellers") or "[]")
+                    res["sellers"] = parsed_sellers if isinstance(parsed_sellers, list) else []
+                except Exception:
+                    res["sellers"] = []
                 return res
             return None
     except Exception:
@@ -288,14 +409,20 @@ def add_tracked_product(
     pincode: Optional[str] = None,
     is_in_stock: bool = True,
     offers: Optional[Any] = None,
+    sellers: Optional[Any] = None,
 ) -> int:
     """Add a new product price drop alert or update target price if already actively tracked."""
-    pin = pincode or get_user_pincode(user_id)
+    pin = format_pincodes(pincode) if pincode else get_user_pincode(user_id)
     stock_val = 1 if is_in_stock else 0
     offers_json = (
         json.dumps(offers or [], ensure_ascii=False)
         if isinstance(offers, (list, tuple))
         else (str(offers) if offers else "[]")
+    )
+    sellers_json = (
+        json.dumps(sellers or [], ensure_ascii=False)
+        if isinstance(sellers, (list, tuple))
+        else (str(sellers) if sellers else "[]")
     )
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -314,11 +441,16 @@ def add_tracked_product(
             cursor.execute(
                 """
                 UPDATE tracked_products
-                SET target_price = ?, current_price = ?, url = ?, image_url = ?, currency = ?, pincode = ?, is_in_stock = ?, offers = ?
+                SET target_price = ?, current_price = ?, url = ?, image_url = ?, currency = ?, pincode = ?, is_in_stock = ?, offers = ?, sellers = ?
                 WHERE id = ?
                 """,
-                (target_price, current_price, url, image_url, currency, pin, stock_val, offers_json, product_id),
+                (target_price, current_price, url, image_url, currency, pin, stock_val, offers_json, sellers_json, product_id),
             )
+            if current_price and current_price > 0:
+                cursor.execute(
+                    "INSERT INTO price_history (product_id, price, is_in_stock) VALUES (?, ?, ?)",
+                    (product_id, float(current_price), stock_val),
+                )
             conn.commit()
             return product_id
 
@@ -326,9 +458,9 @@ def add_tracked_product(
             """
             INSERT INTO tracked_products (
                 user_id, chat_id, platform, asin, title, url, image_url,
-                target_price, initial_price, current_price, lowest_price, currency, pincode, is_in_stock, offers, is_active
+                target_price, initial_price, current_price, lowest_price, currency, pincode, is_in_stock, offers, sellers, is_active
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 user_id,
@@ -346,10 +478,17 @@ def add_tracked_product(
                 pin,
                 stock_val,
                 offers_json,
+                sellers_json,
             ),
         )
+        new_id = cursor.lastrowid
+        if new_id and current_price and current_price > 0:
+            cursor.execute(
+                "INSERT INTO price_history (product_id, price, is_in_stock) VALUES (?, ?, ?)",
+                (new_id, float(current_price), stock_val),
+            )
         conn.commit()
-        return cursor.lastrowid
+        return new_id
 
 
 def parse_pincodes(raw: Any) -> List[str]:
@@ -376,13 +515,14 @@ def format_pincodes(pins: Any) -> str:
 
 
 def _decode_product_row(row: sqlite3.Row) -> Dict[str, Any]:
-    """Decode JSON fields (offers, pincode_status) and parsed pincodes list on a product row."""
+    """Decode JSON fields (offers, sellers, pincode_status) and parsed pincodes list on a product row."""
     r = dict(row)
-    try:
-        parsed_offers = json.loads(r.get("offers") or "[]")
-        r["offers"] = parsed_offers if isinstance(parsed_offers, list) else []
-    except Exception:
-        r["offers"] = []
+    for json_field, fallback in (("offers", []), ("sellers", [])):
+        try:
+            parsed = json.loads(r.get(json_field) or "[]")
+            r[json_field] = parsed if isinstance(parsed, list) else fallback
+        except Exception:
+            r[json_field] = list(fallback)
     try:
         parsed_status = json.loads(r.get("pincode_status") or "{}")
         r["pincode_status"] = parsed_status if isinstance(parsed_status, dict) else {}
@@ -403,6 +543,7 @@ def get_product_by_id(product_id: int, user_id: Optional[int] = None) -> Optiona
                        target_price, initial_price, current_price, lowest_price, currency, pincode,
                        COALESCE(is_in_stock, 1) AS is_in_stock,
                        COALESCE(offers, '[]') AS offers,
+                       COALESCE(sellers, '[]') AS sellers,
                        COALESCE(pincode_status, '{}') AS pincode_status,
                        created_at
                 FROM tracked_products
@@ -418,6 +559,7 @@ def get_product_by_id(product_id: int, user_id: Optional[int] = None) -> Optiona
                        target_price, initial_price, current_price, lowest_price, currency, pincode,
                        COALESCE(is_in_stock, 1) AS is_in_stock,
                        COALESCE(offers, '[]') AS offers,
+                       COALESCE(sellers, '[]') AS sellers,
                        COALESCE(pincode_status, '{}') AS pincode_status,
                        created_at
                 FROM tracked_products
@@ -440,6 +582,7 @@ def get_user_products(user_id: int) -> List[Dict[str, Any]]:
                    target_price, initial_price, current_price, lowest_price, currency, pincode,
                    COALESCE(is_in_stock, 1) AS is_in_stock,
                    COALESCE(offers, '[]') AS offers,
+                   COALESCE(sellers, '[]') AS sellers,
                    COALESCE(pincode_status, '{}') AS pincode_status,
                    created_at
             FROM tracked_products
@@ -461,6 +604,7 @@ def get_all_active_products() -> List[Dict[str, Any]]:
                    target_price, initial_price, current_price, lowest_price, currency, pincode,
                    COALESCE(is_in_stock, 1) AS is_in_stock,
                    COALESCE(offers, '[]') AS offers,
+                   COALESCE(sellers, '[]') AS sellers,
                    COALESCE(pincode_status, '{}') AS pincode_status
             FROM tracked_products
             WHERE is_active = 1
@@ -488,6 +632,45 @@ def update_product_offers(product_id: int, offers: Any) -> None:
             (offers_json, product_id),
         )
         conn.commit()
+
+
+def update_product_sellers(product_id: int, sellers: Any) -> None:
+    """Persist scraped seller & Buy Box comparison list for a tracked product."""
+    sellers_json = (
+        json.dumps(sellers or [], ensure_ascii=False)
+        if isinstance(sellers, (list, tuple))
+        else (str(sellers) if sellers else "[]")
+    )
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE tracked_products
+            SET sellers = ?,
+                last_checked_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (sellers_json, product_id),
+        )
+        conn.commit()
+
+
+def update_product_target_price(product_id: int, target_price: float, user_id: Optional[int] = None) -> bool:
+    """Update target price for a tracked product (works on active or inactive items in admin)."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        if user_id is not None:
+            cursor.execute(
+                "UPDATE tracked_products SET target_price = ? WHERE id = ? AND user_id = ?",
+                (float(target_price), product_id, user_id),
+            )
+        else:
+            cursor.execute(
+                "UPDATE tracked_products SET target_price = ? WHERE id = ?",
+                (float(target_price), product_id),
+            )
+        conn.commit()
+        return cursor.rowcount > 0
 
 
 def update_product_stock_status(product_id: int, is_in_stock: bool, current_price: Optional[float] = None) -> None:
@@ -644,6 +827,29 @@ def reactivate_tracked_product(product_id: int) -> bool:
         return cursor.rowcount > 0
 
 
+def get_product_by_id_admin(product_id: int) -> Optional[Dict[str, Any]]:
+    """Retrieve any tracked product by ID (active or inactive) for admin operations."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
+                   target_price, initial_price, current_price, lowest_price, currency, pincode,
+                   COALESCE(is_in_stock, 1) AS is_in_stock,
+                   COALESCE(offers, '[]') AS offers,
+                   COALESCE(sellers, '[]') AS sellers,
+                   COALESCE(pincode_status, '{}') AS pincode_status,
+                   created_at, last_checked_at, is_active, triggered_at
+            FROM tracked_products
+            WHERE id = ?
+            LIMIT 1
+            """,
+            (product_id,),
+        )
+        row = cursor.fetchone()
+        return _decode_product_row(row) if row else None
+
+
 def get_all_tracked_products_admin(
     status: str = "all",
     platform: str = "all",
@@ -655,39 +861,47 @@ def get_all_tracked_products_admin(
     params: List[Any] = []
 
     if status == "active":
-        clauses.append("is_active = 1")
+        clauses.append("tp.is_active = 1")
     elif status == "triggered":
-        clauses.append("triggered_at IS NOT NULL")
+        clauses.append("tp.triggered_at IS NOT NULL")
     elif status == "inactive":
-        clauses.append("is_active = 0")
+        clauses.append("tp.is_active = 0")
 
     if platform and platform.lower() != "all":
-        clauses.append("LOWER(platform) = LOWER(?)")
+        clauses.append("LOWER(tp.platform) = LOWER(?)")
         params.append(platform)
 
     if user_id is not None:
-        clauses.append("user_id = ?")
+        clauses.append("tp.user_id = ?")
         params.append(int(user_id))
 
     if search and search.strip():
         q = f"%{search.strip()}%"
-        clauses.append("(title LIKE ? OR asin LIKE ? OR pincode LIKE ? OR CAST(user_id AS TEXT) LIKE ?)")
-        params.extend([q, q, q, q])
+        clauses.append(
+            "(tp.title LIKE ? OR tp.asin LIKE ? OR tp.pincode LIKE ? OR CAST(tp.user_id AS TEXT) LIKE ? "
+            "OR COALESCE(us.username, '') LIKE ? OR COALESCE(us.first_name, '') LIKE ?)"
+        )
+        params.extend([q, q, q, q, q, q])
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
             f"""
-            SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
-                   target_price, initial_price, current_price, lowest_price, currency, pincode,
-                   COALESCE(is_in_stock, 1) AS is_in_stock,
-                   COALESCE(offers, '[]') AS offers,
-                   COALESCE(pincode_status, '{{}}') AS pincode_status,
-                   created_at, last_checked_at, is_active, triggered_at
-            FROM tracked_products
+            SELECT tp.id, tp.user_id, tp.chat_id, tp.platform, tp.asin AS item_id, tp.title, tp.url, tp.image_url,
+                   tp.target_price, tp.initial_price, tp.current_price, tp.lowest_price, tp.currency, tp.pincode,
+                   COALESCE(tp.is_in_stock, 1) AS is_in_stock,
+                   COALESCE(tp.offers, '[]') AS offers,
+                   COALESCE(tp.sellers, '[]') AS sellers,
+                   COALESCE(tp.pincode_status, '{{}}') AS pincode_status,
+                   COALESCE(us.username, '') AS username,
+                   COALESCE(us.first_name, '') AS first_name,
+                   COALESCE(us.plan, 'free') AS user_plan,
+                   tp.created_at, tp.last_checked_at, tp.is_active, tp.triggered_at
+            FROM tracked_products tp
+            LEFT JOIN user_settings us ON us.user_id = tp.user_id
             {where_sql}
-            ORDER BY is_active DESC, created_at DESC
+            ORDER BY tp.is_active DESC, tp.created_at DESC
             LIMIT 500
             """,
             params,
@@ -696,25 +910,43 @@ def get_all_tracked_products_admin(
 
 
 def get_all_users_summary() -> List[Dict[str, Any]]:
-    """Return per-user tracking summary and default pincode."""
+    """Return per-user tracking summary, profile metadata, tags, and SaaS quota plan."""
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
             """
             SELECT
-                tp.user_id,
+                u.user_id,
                 COALESCE(us.pincode, '110001') AS default_pincode,
-                COUNT(*) AS total_products,
+                COALESCE(us.username, '') AS username,
+                COALESCE(us.first_name, '') AS first_name,
+                COALESCE(us.plan, 'free') AS plan,
+                COALESCE(us.max_products, 5) AS max_products,
+                COALESCE(us.tags, '') AS tags,
+                COUNT(tp.id) AS total_products,
                 SUM(CASE WHEN tp.is_active = 1 THEN 1 ELSE 0 END) AS active_products,
                 SUM(CASE WHEN tp.triggered_at IS NOT NULL THEN 1 ELSE 0 END) AS triggered_alerts,
-                MAX(tp.created_at) AS last_tracked_at
-            FROM tracked_products tp
-            LEFT JOIN user_settings us ON us.user_id = tp.user_id
-            GROUP BY tp.user_id
-            ORDER BY active_products DESC, total_products DESC
+                MAX(COALESCE(tp.created_at, us.updated_at)) AS last_tracked_at
+            FROM (
+                SELECT user_id FROM tracked_products
+                UNION
+                SELECT user_id FROM user_settings
+            ) u
+            LEFT JOIN user_settings us ON us.user_id = u.user_id
+            LEFT JOIN tracked_products tp ON tp.user_id = u.user_id
+            GROUP BY u.user_id
+            ORDER BY active_products DESC, total_products DESC, u.user_id DESC
             """
         )
-        return [dict(row) for row in cursor.fetchall()]
+        rows = []
+        for row in cursor.fetchall():
+            d = dict(row)
+            d["total_products"] = int(d.get("total_products") or 0)
+            d["active_products"] = int(d.get("active_products") or 0)
+            d["triggered_alerts"] = int(d.get("triggered_alerts") or 0)
+            d["max_products"] = int(d.get("max_products") or 5)
+            rows.append(d)
+        return rows
 
 
 def get_admin_stats() -> Dict[str, Any]:
@@ -782,11 +1014,370 @@ def get_admin_stats() -> Dict[str, Any]:
         )
         recent_triggers = [dict(r) for r in cursor.fetchall()]
 
+        cursor.execute("SELECT COUNT(*) AS cnt FROM alert_logs")
+        alerts_row = cursor.fetchone()
+        total_alert_logs = int(alerts_row["cnt"]) if alerts_row else 0
+
         return {
             **summary,
+            "total_alert_logs": total_alert_logs,
             "potential_savings": round(potential_savings, 2),
             "platforms": platforms,
             "top_pincodes": [{"pincode": k, "count": v} for k, v in top_pincodes],
             "recent_triggers": recent_triggers,
             "db_file": DB_FILE,
         }
+
+
+# ---------------------------------------------------------
+# Price History, Alert Logs, Scraper Telemetry & SaaS Settings
+# ---------------------------------------------------------
+
+def record_price_history(product_id: int, price: float, is_in_stock: bool = True) -> None:
+    """Append a price/stock snapshot to price_history for trend charting."""
+    if not product_id or price is None or price <= 0:
+        return
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO price_history (product_id, price, is_in_stock) VALUES (?, ?, ?)",
+                (int(product_id), float(price), 1 if is_in_stock else 0),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def get_price_history(product_id: int, limit: int = 200) -> List[Dict[str, Any]]:
+    """Return chronological price history snapshots for a tracked product."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, product_id, price, is_in_stock, recorded_at
+            FROM (
+                SELECT id, product_id, price, is_in_stock, recorded_at
+                FROM price_history
+                WHERE product_id = ?
+                ORDER BY recorded_at DESC, id DESC
+                LIMIT ?
+            ) sub
+            ORDER BY recorded_at ASC, id ASC
+            """,
+            (int(product_id), int(limit)),
+        )
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def log_alert(
+    user_id: int,
+    product_id: Optional[int] = None,
+    alert_type: str = "info",
+    platform: str = "",
+    title: str = "",
+    message_preview: str = "",
+    delivery_status: str = "sent",
+    error_text: str = "",
+) -> None:
+    """Record a notification delivery attempt in alert_logs."""
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO alert_logs (
+                    user_id, product_id, alert_type, platform, title, message_preview, delivery_status, error_text
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(user_id),
+                    int(product_id) if product_id is not None else None,
+                    str(alert_type or "info")[:40],
+                    str(platform or "")[:40],
+                    str(title or "")[:200],
+                    str(message_preview or "")[:300],
+                    str(delivery_status or "sent")[:20],
+                    str(error_text or "")[:300],
+                ),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def get_alert_logs(limit: int = 200, alert_type: str = "all") -> List[Dict[str, Any]]:
+    """Retrieve recent alert delivery logs joined with user profile info."""
+    clauses = []
+    params: List[Any] = []
+    if alert_type and alert_type.lower() != "all":
+        clauses.append("LOWER(al.alert_type) = LOWER(?)")
+        params.append(alert_type)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(int(limit))
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"""
+            SELECT al.id, al.user_id, al.product_id, al.alert_type, al.platform, al.title,
+                   al.message_preview, al.delivery_status, al.error_text, al.created_at,
+                   COALESCE(us.username, '') AS username,
+                   COALESCE(us.first_name, '') AS first_name
+            FROM alert_logs al
+            LEFT JOIN user_settings us ON us.user_id = al.user_id
+            {where_sql}
+            ORDER BY al.created_at DESC, al.id DESC
+            LIMIT ?
+            """,
+            params,
+        )
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def log_scrape_event(
+    platform: str,
+    url: str = "",
+    success: bool = True,
+    duration_ms: int = 0,
+    error_message: str = "",
+) -> None:
+    """Record a single scraper attempt outcome and latency for health analytics."""
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO scraper_logs (platform, url, success, duration_ms, error_message)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    str(platform or "Unknown")[:40],
+                    str(url or "")[:300],
+                    1 if success else 0,
+                    int(duration_ms or 0),
+                    str(error_message or "")[:300],
+                ),
+            )
+            # Keep table bounded to last 5,000 events
+            cursor.execute(
+                "DELETE FROM scraper_logs WHERE id < (SELECT MAX(id) - 5000 FROM scraper_logs)"
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def get_scraper_health(hours: int = 24) -> Dict[str, Any]:
+    """Aggregate per-platform scraper success rates, avg latency, and recent errors."""
+    window = f"-{int(hours)} hours"
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT
+                platform,
+                COUNT(*) AS total,
+                SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS ok,
+                SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS failed,
+                ROUND(AVG(duration_ms), 0) AS avg_ms,
+                MAX(created_at) AS last_at
+            FROM scraper_logs
+            WHERE created_at >= datetime('now', ?)
+            GROUP BY platform
+            ORDER BY total DESC
+            """,
+            (window,),
+        )
+        platforms = []
+        for row in cursor.fetchall():
+            d = dict(row)
+            total = int(d.get("total") or 0)
+            ok = int(d.get("ok") or 0)
+            d["total"] = total
+            d["ok"] = ok
+            d["failed"] = int(d.get("failed") or 0)
+            d["avg_ms"] = int(d.get("avg_ms") or 0)
+            d["success_rate"] = round((ok / total) * 100.0, 1) if total > 0 else 100.0
+            platforms.append(d)
+
+        cursor.execute(
+            """
+            SELECT id, platform, url, duration_ms, error_message, created_at
+            FROM scraper_logs
+            WHERE success = 0
+            ORDER BY created_at DESC, id DESC
+            LIMIT 40
+            """
+        )
+        recent_errors = [dict(r) for r in cursor.fetchall()]
+
+        return {
+            "window_hours": int(hours),
+            "platforms": platforms,
+            "recent_errors": recent_errors,
+        }
+
+
+def get_setting(key: str, default: Optional[str] = None) -> Optional[str]:
+    """Read a runtime setting from app_settings."""
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT value FROM app_settings WHERE key = ? LIMIT 1", (str(key),))
+            row = cursor.fetchone()
+            if row:
+                return str(row["value"])
+    except Exception:
+        pass
+    return default
+
+
+def set_setting(key: str, value: Any) -> None:
+    """Persist a runtime setting to app_settings."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (str(key), str(value)),
+        )
+        conn.commit()
+
+
+def get_all_settings() -> Dict[str, str]:
+    """Return all runtime settings as a dictionary."""
+    defaults = {
+        "check_interval": str(os.getenv("CHECK_INTERVAL", "900")),
+        "polling_paused": "0",
+        "free_plan_limit": "5",
+    }
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT key, value FROM app_settings")
+            for row in cursor.fetchall():
+                defaults[str(row["key"])] = str(row["value"])
+    except Exception:
+        pass
+    return defaults
+
+
+def upsert_user_profile(user_id: int, username: str = "", first_name: str = "") -> None:
+    """Save or refresh a Telegram user's username and first name without overwriting pincode/plan."""
+    if not user_id:
+        return
+    try:
+        uname = str(username or "").lstrip("@").strip()[:64]
+        fname = str(first_name or "").strip()[:100]
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO user_settings (user_id, pincode, username, first_name, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE user_settings.username END,
+                    first_name = CASE WHEN excluded.first_name != '' THEN excluded.first_name ELSE user_settings.first_name END,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (int(user_id), DEFAULT_PINCODE, uname, fname),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def update_user_plan(
+    user_id: int,
+    plan: str = "free",
+    max_products: Optional[int] = None,
+    tags: Optional[str] = None,
+) -> bool:
+    """Update a user's SaaS tier (free/vip), product quota limit, and optional CRM tags."""
+    norm_plan = "vip" if str(plan).strip().lower() in ("vip", "pro", "paid", "unlimited") else "free"
+    if max_products is None:
+        try:
+            default_free = int(get_setting("free_plan_limit", "5") or 5)
+        except Exception:
+            default_free = 5
+        limit_val = 9999 if norm_plan == "vip" else default_free
+    else:
+        limit_val = max(1, int(max_products))
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO user_settings (user_id, pincode, plan, max_products, tags, updated_at)
+            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET
+                plan = excluded.plan,
+                max_products = excluded.max_products,
+                tags = CASE WHEN ? IS NOT NULL THEN excluded.tags ELSE user_settings.tags END,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (int(user_id), DEFAULT_PINCODE, norm_plan, limit_val, str(tags or ""), tags),
+        )
+        conn.commit()
+        return True
+
+
+def can_user_track_more(user_id: int, item_id: Optional[str] = None, platform: Optional[str] = None) -> tuple:
+    """Check whether a user can track an additional product.
+    Returns (allowed: bool, active_count: int, max_allowed: int, plan: str).
+    Updating an existing active item for the same (platform, item_id) is always allowed.
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) AS cnt FROM tracked_products WHERE user_id = ? AND is_active = 1",
+            (int(user_id),),
+        )
+        active_count = int((cursor.fetchone() or {"cnt": 0})["cnt"])
+
+        if item_id and platform:
+            cursor.execute(
+                "SELECT id FROM tracked_products WHERE user_id = ? AND platform = ? AND asin = ? AND is_active = 1 LIMIT 1",
+                (int(user_id), platform, item_id),
+            )
+            if cursor.fetchone():
+                cursor.execute(
+                    "SELECT COALESCE(plan, 'free') AS plan, COALESCE(max_products, 5) AS max_products FROM user_settings WHERE user_id = ?",
+                    (int(user_id),),
+                )
+                row = cursor.fetchone()
+                plan = str(row["plan"]) if row else "free"
+                max_p = int(row["max_products"]) if row else 5
+                return (True, active_count, max_p, plan)
+
+        cursor.execute(
+            "SELECT COALESCE(plan, 'free') AS plan, COALESCE(max_products, 5) AS max_products FROM user_settings WHERE user_id = ?",
+            (int(user_id),),
+        )
+        row = cursor.fetchone()
+        plan = str(row["plan"]) if row else "free"
+        max_allowed = int(row["max_products"]) if row else int(get_setting("free_plan_limit", "5") or 5)
+        if plan == "vip":
+            max_allowed = max(max_allowed, 9999)
+            return (True, active_count, max_allowed, plan)
+        return (active_count < max_allowed, active_count, max_allowed, plan)
+
+
+def get_all_active_chat_ids() -> List[int]:
+    """Return all distinct user/chat IDs known to the bot for broadcasts."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT DISTINCT chat_id AS uid FROM tracked_products WHERE chat_id IS NOT NULL
+            UNION
+            SELECT DISTINCT user_id AS uid FROM user_settings WHERE user_id IS NOT NULL
+            """
+        )
+        return [int(r["uid"]) for r in cursor.fetchall() if r["uid"]]

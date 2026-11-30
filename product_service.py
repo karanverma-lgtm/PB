@@ -2267,6 +2267,7 @@ def fetch_savana_product(url: str, pincode: Optional[str] = None) -> Optional[Di
 
 def fetch_product(url_or_text: str, pincode: Optional[str] = None, include_sellers: bool = False) -> Optional[Dict[str, Any]]:
     """Automatically detect platform and fetch live product details for specified pincode."""
+    t0 = time.monotonic()
     clean_target = clean_url_from_text(url_or_text)
     platform = detect_platform(clean_target)
 
@@ -2285,26 +2286,54 @@ def fetch_product(url_or_text: str, pincode: Optional[str] = None, include_selle
     }
 
     res: Optional[Dict[str, Any]] = None
-    if platform in dispatch:
-        res = dispatch[platform](clean_target, pincode=pincode)
-    else:
-        # Fallback cascade across supported platforms
-        for fetcher in [
-            fetch_amazon_product,
-            fetch_flipkart_product,
-            fetch_myntra_product,
-            fetch_nykaa_product,
-            fetch_tira_product,
-            fetch_savana_product,
-            fetch_meesho_product,
-            fetch_jiomart_product,
-            fetch_reliancedigital_product,
-            fetch_croma_product,
-            fetch_samsung_product,
-        ]:
-            res = fetcher(clean_target, pincode=pincode)
-            if res:
-                break
+    scrape_err = ""
+    try:
+        if platform in dispatch:
+            res = dispatch[platform](clean_target, pincode=pincode)
+        else:
+            # Fallback cascade across supported platforms
+            for fetcher in [
+                fetch_amazon_product,
+                fetch_flipkart_product,
+                fetch_myntra_product,
+                fetch_nykaa_product,
+                fetch_tira_product,
+                fetch_savana_product,
+                fetch_meesho_product,
+                fetch_jiomart_product,
+                fetch_reliancedigital_product,
+                fetch_croma_product,
+                fetch_samsung_product,
+            ]:
+                res = fetcher(clean_target, pincode=pincode)
+                if res:
+                    break
+    except Exception as exc:
+        scrape_err = str(exc)
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    resolved_platform = (res.get("platform") if isinstance(res, dict) else None) or platform or "Unknown"
+    has_valid_result = bool(
+        res
+        and (
+            (res.get("price") or 0) > 0
+            or (res.get("title") and not res.get("in_stock", True))
+        )
+    )
+    if not has_valid_result and not scrape_err:
+        scrape_err = "Empty product or CAPTCHA/blocked response"
+
+    try:
+        import database
+        database.log_scrape_event(
+            platform=resolved_platform,
+            url=clean_target,
+            success=has_valid_result,
+            duration_ms=duration_ms,
+            error_message="" if has_valid_result else scrape_err,
+        )
+    except Exception:
+        pass
 
     if res is not None:
         res.setdefault("offers", [])
@@ -2540,3 +2569,68 @@ def fetch_sellers(url_or_text: str, pincode: Optional[str] = None) -> Optional[D
         "all_sellers_url": other_url or prod["url"],
         "has_other_sellers_link": bool(other_url),
     }
+
+
+_webshare_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def get_webshare_usage_stats(force_refresh: bool = False) -> Dict[str, Any]:
+    """Fetch live proxy bandwidth, request count, and success rate from Webshare API v2."""
+    now = time.time()
+    if not force_refresh and _webshare_cache.get("data") and (now - float(_webshare_cache.get("ts") or 0)) < 60:
+        return _webshare_cache["data"]
+
+    api_key = os.getenv("webshare_io") or os.getenv("WEBSHARE_API_KEY") or ""
+    if not api_key:
+        return {"configured": False, "error": "webshare_io API key not configured"}
+
+    hdrs = {"Authorization": f"Token {api_key.strip()}"}
+    result: Dict[str, Any] = {"configured": True, "ok": False}
+    try:
+        r_agg = requests.get("https://proxy.webshare.io/api/v2/stats/aggregate/", headers=hdrs, timeout=10)
+        if r_agg.status_code != 200:
+            result["error"] = f"Webshare aggregate API HTTP {r_agg.status_code}"
+            return result
+        agg = r_agg.json() or {}
+
+        sub_info: Dict[str, Any] = {}
+        try:
+            r_sub = requests.get("https://proxy.webshare.io/api/v2/subscription/", headers=hdrs, timeout=10)
+            if r_sub.status_code == 200:
+                sub_info = r_sub.json() or {}
+        except Exception:
+            pass
+
+        bw_bytes = float(agg.get("bandwidth_total") or 0)
+        bw_mb = round(bw_bytes / (1024 * 1024), 2)
+        bw_gb = round(bw_bytes / (1024 * 1024 * 1024), 4)
+
+        limit_bytes = float(sub_info.get("bandwidth_limit") or 0)
+        limit_gb = round(limit_bytes / (1024 * 1024 * 1024), 2) if limit_bytes > 0 else 1.0
+
+        req_total = int(agg.get("requests_total") or 0)
+        req_ok = int(agg.get("requests_successful") or 0)
+        req_fail = int(agg.get("requests_failed") or 0)
+        success_rate = round((req_ok / req_total) * 100.0, 1) if req_total > 0 else 100.0
+
+        result = {
+            "configured": True,
+            "ok": True,
+            "bandwidth_bytes": int(bw_bytes),
+            "bandwidth_mb": bw_mb,
+            "bandwidth_gb": bw_gb,
+            "bandwidth_limit_gb": limit_gb,
+            "bandwidth_remaining_gb": round(max(0.0, limit_gb - bw_gb), 4),
+            "requests_total": req_total,
+            "requests_successful": req_ok,
+            "requests_failed": req_fail,
+            "success_rate": success_rate,
+            "proxies_used": int(agg.get("number_of_proxies_used") or 0),
+            "countries_used": agg.get("countries_used") or {},
+            "plan_name": (sub_info.get("plan") or {}).get("name") if isinstance(sub_info.get("plan"), dict) else "Free / Standard",
+        }
+        _webshare_cache["ts"] = now
+        _webshare_cache["data"] = result
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
