@@ -18,16 +18,21 @@ and robust selector cascading to reliably extract live prices, titles, images, a
 
 from __future__ import annotations
 
+import os
 import json
 import re
 import time
 import logging
 import threading
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 from curl_cffi import requests
 from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,113 @@ except Exception:
 # Global lock to ensure only 1 Camoufox headless browser instance runs at a time (prevents OOM on 512MB RAM)
 _CAMOUFOX_LOCK = threading.Lock()
 
+# ---------------------------------------------------------------------
+# Webshare / Proxy Rotation Manager (auto-loads from webshare_io / PROXY_URL)
+# ---------------------------------------------------------------------
+_PROXY_LOCK = threading.Lock()
+_PROXY_CACHE: List[str] = []
+_PROXY_CACHE_TS: float = 0.0
+_PROXY_CACHE_TTL: float = 3600.0  # Refresh Webshare list every 1 hour
+
+
+def _get_proxy_pool(force_refresh: bool = False) -> List[str]:
+    """Return list of configured proxy URLs (rotating gateway first, then individual proxies)."""
+    global _PROXY_CACHE, _PROXY_CACHE_TS
+    now = time.time()
+    with _PROXY_LOCK:
+        if not force_refresh and _PROXY_CACHE and (now - _PROXY_CACHE_TS) < _PROXY_CACHE_TTL:
+            return list(_PROXY_CACHE)
+
+        direct_proxy = (os.getenv("PROXY_URL") or "").strip().strip('"').strip("'")
+        if direct_proxy:
+            _PROXY_CACHE = [direct_proxy]
+            _PROXY_CACHE_TS = now
+            return list(_PROXY_CACHE)
+
+        token_or_url = (
+            os.getenv("webshare_io")
+            or os.getenv("WEBSHARE_IO")
+            or os.getenv("WEBSHARE_API_KEY")
+            or ""
+        ).strip().strip('"').strip("'")
+
+        if not token_or_url:
+            _PROXY_CACHE = []
+            _PROXY_CACHE_TS = now
+            return []
+
+        if token_or_url.startswith(("http://", "https://", "socks4://", "socks5://")):
+            _PROXY_CACHE = [token_or_url]
+            _PROXY_CACHE_TS = now
+            return list(_PROXY_CACHE)
+
+        # Treat as Webshare API v2 Token
+        pool: List[str] = []
+        hdrs = {"Authorization": f"Token {token_or_url}"}
+        try:
+            r_cfg = requests.get("https://proxy.webshare.io/api/v2/proxy/config/", headers=hdrs, timeout=10)
+            if r_cfg.status_code == 200:
+                cfg = r_cfg.json()
+                uname = cfg.get("username")
+                pwd = cfg.get("password")
+                if uname and pwd:
+                    pool.append(f"http://{uname}-rotate:{pwd}@p.webshare.io:80")
+        except Exception as e:
+            logger.debug(f"Webshare config fetch failed: {e}")
+
+        try:
+            r_list = requests.get(
+                "https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page=1&page_size=25",
+                headers=hdrs,
+                timeout=10,
+            )
+            if r_list.status_code == 200:
+                for item in r_list.json().get("results", []):
+                    if not item.get("valid", True):
+                        continue
+                    u = item.get("username")
+                    p = item.get("password")
+                    addr = item.get("proxy_address")
+                    port = item.get("port")
+                    if u and p and addr and port:
+                        px_url = f"http://{u}:{p}@{addr}:{port}"
+                        if px_url not in pool:
+                            pool.append(px_url)
+        except Exception as e:
+            logger.debug(f"Webshare proxy list fetch failed: {e}")
+
+        if pool:
+            logger.info(f"Loaded {len(pool)} Webshare proxy endpoint(s) (rotating + direct pool).")
+        _PROXY_CACHE = pool
+        _PROXY_CACHE_TS = now
+        return list(_PROXY_CACHE)
+
+
+def get_proxy_dict(index: int = 0) -> Optional[Dict[str, str]]:
+    """Return curl_cffi proxies dict for the specified pool index, or None if no proxy configured."""
+    pool = _get_proxy_pool()
+    if not pool:
+        return None
+    px = pool[index % len(pool)]
+    return {"http": px, "https": px}
+
+
+def get_camoufox_proxy(index: int = 0) -> Optional[Dict[str, str]]:
+    """Return Playwright/Camoufox proxy config dict from configured Webshare/PROXY_URL pool."""
+    pool = _get_proxy_pool()
+    if not pool:
+        return None
+    raw = pool[index % len(pool)]
+    parsed = urllib.parse.urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        return None
+    cfg: Dict[str, str] = {"server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"}
+    if parsed.username:
+        cfg["username"] = urllib.parse.unquote(parsed.username)
+    if parsed.password:
+        cfg["password"] = urllib.parse.unquote(parsed.password)
+    return cfg
+
 
 def fetch_page_with_camoufox(url: str, timeout_ms: int = 25000, pincode: Optional[str] = None) -> Optional[str]:
     """Render full dynamic JavaScript page using Camoufox stealth browser with single-instance memory protection."""
@@ -57,7 +169,11 @@ def fetch_page_with_camoufox(url: str, timeout_ms: int = 25000, pincode: Optiona
 
     try:
         logger.info(f"🦊 Invoking Camoufox stealth browser for {url[:60]}...")
-        with Camoufox(headless=True, humanize=True) as browser:
+        cam_kwargs: Dict[str, Any] = {"headless": True, "humanize": True}
+        cam_proxy = get_camoufox_proxy(0)
+        if cam_proxy:
+            cam_kwargs["proxy"] = cam_proxy
+        with Camoufox(**cam_kwargs) as browser:
             page = browser.new_page()
             if pincode:
                 pin = str(pincode).strip()
@@ -423,20 +539,23 @@ def resolve_amazon_short_url(target: str) -> str:
     if not any(k in clean.lower() for k in ["amzn.to", "amzn.in", "bit.ly", "tinyurl.com"]):
         return clean
 
-    # Method 1: Fast HTTP redirect check with curl_cffi (allow_redirects=False)
-    try:
-        r = requests.get(
-            clean,
-            impersonate="chrome120",
-            headers={"User-Agent": AMAZON_HEADERS["User-Agent"]},
-            allow_redirects=False,
-            timeout=8,
-        )
-        loc = r.headers.get("Location") or r.headers.get("location")
-        if loc:
-            return loc
-    except Exception as e:
-        logger.debug(f"curl_cffi short url check failed: {e}")
+    # Method 1: Fast HTTP redirect check with curl_cffi (Webshare proxy first if configured, then direct)
+    proxy_candidates = [get_proxy_dict(0), None] if get_proxy_dict(0) else [None]
+    for px in proxy_candidates:
+        try:
+            r = requests.get(
+                clean,
+                impersonate="chrome124",
+                headers={"User-Agent": AMAZON_HEADERS["User-Agent"]},
+                proxies=px,
+                allow_redirects=False,
+                timeout=8,
+            )
+            loc = r.headers.get("Location") or r.headers.get("location")
+            if loc:
+                return loc
+        except Exception as e:
+            logger.debug(f"curl_cffi short url check failed (proxy={bool(px)}): {e}")
 
     # Method 2: Standard urllib redirect handler (avoids page download / anti-bot gates)
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -690,31 +809,45 @@ def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Opt
         canonical_url = f"https://www.{domain}/dp/{asin}"
         mobile_url = f"https://www.{domain}/gp/aw/d/{asin}"
 
-        # 1. Primary: Try desktop and mobile endpoints with fast TLS browser impersonations
-        fetch_attempts = [
-            (canonical_url, "chrome124", AMAZON_HEADERS),
-            (mobile_url, "chrome120", AMAZON_HEADERS),
-            (canonical_url, "safari17_0", None),
-            (mobile_url, "safari15_5", None),
+        # 1. Primary: Try direct + Webshare rotating proxies with Session Cookie Warmup & native TLS headers
+        pool = _get_proxy_pool()
+        session_configs: List[tuple] = [
+            (None, "chrome124", None),
+            (None, "safari17_0", None),
         ]
+        if pool:
+            # Rotate through Webshare gateway + up to 2 direct proxies with native Chrome headers
+            session_configs.append((get_proxy_dict(0), "chrome124", None))
+            if len(pool) > 1:
+                session_configs.append((get_proxy_dict(1), "chrome124", None))
+            if len(pool) > 2:
+                session_configs.append((get_proxy_dict(2), "chrome120", None))
 
-        for target_url, imp, hdrs in fetch_attempts:
+        for px, imp, hdrs in session_configs:
             try:
-                r = requests.get(target_url, impersonate=imp, headers=hdrs, timeout=15)
-                if r.status_code == 200:
-                    if "api-services-support@amazon.com" in r.text or "validateCaptcha" in r.text:
-                        logger.warning(f"Amazon CAPTCHA on {target_url} ({imp}), trying next profile...")
-                        continue
-                    soup = BeautifulSoup(r.text, "html.parser")
-                    parsed = parse_amazon_soup(soup, asin, canonical_url, pincode=pincode)
-                    if parsed:
-                        return parsed
-                    logger.debug(f"Amazon soft-block/incomplete HTML on {target_url} ({imp}), trying next profile...")
-                elif r.status_code in [429, 503]:
-                    time.sleep(1.0)
+                sess = requests.Session(impersonate=imp, proxies=px)
+                # Warm up session cookies to avoid cold-hit Amazon bot/CAPTCHA gates
+                try:
+                    sess.get(f"https://www.{domain}/robots.txt", headers=hdrs, timeout=8)
+                except Exception:
+                    pass
+
+                for target_url in (mobile_url, canonical_url):
+                    r = sess.get(target_url, headers=hdrs, timeout=15)
+                    if r.status_code == 200:
+                        if "api-services-support@amazon.com" in r.text or "validateCaptcha" in r.text:
+                            logger.warning(f"Amazon CAPTCHA on {target_url} ({imp}, proxy={bool(px)}), trying next profile...")
+                            continue
+                        soup = BeautifulSoup(r.text, "html.parser")
+                        parsed = parse_amazon_soup(soup, asin, canonical_url, pincode=pincode)
+                        if parsed:
+                            return parsed
+                        logger.debug(f"Amazon soft-block/incomplete HTML on {target_url} ({imp}, proxy={bool(px)})...")
+                    elif r.status_code in [429, 503]:
+                        time.sleep(0.8)
             except Exception as req_err:
-                logger.debug(f"Attempt failed for {target_url} ({imp}): {req_err}")
-                time.sleep(0.5)
+                logger.debug(f"Amazon session attempt failed ({imp}, proxy={bool(px)}): {req_err}")
+                time.sleep(0.4)
 
         # 2. Automated Secondary Fallback: Camoufox stealth browser (bypasses WAF & solves challenges)
         if CAMOUFOX_AVAILABLE:
