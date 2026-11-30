@@ -62,6 +62,15 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 # Helper Functions
 # ---------------------------------------------------------
 
+async def run_blocking(func, *args, **kwargs):
+    """Run blocking I/O in thread pool (compatible with Python 3.8+ and 3.9+)."""
+    to_thread_fn = getattr(asyncio, "to_thread", None)
+    if to_thread_fn is not None:
+        return await to_thread_fn(func, *args, **kwargs)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+
+
 def format_interval(seconds: int) -> str:
     """Format interval in seconds into human readable text (e.g. 1 hour and 30 minutes)."""
     hrs = seconds // 3600
@@ -256,8 +265,63 @@ def build_sellers_message(seller_data: dict, user_pin: str) -> tuple[str, Inline
     return text, InlineKeyboardMarkup(keyboard)
 
 
+def build_pin_count_prompt(product_id: int, product_title: str, current_pins: list[str]) -> tuple[str, InlineKeyboardMarkup]:
+    """Step 1 prompt: ask how many PIN codes the user wants to track for this product."""
+    title_escaped = html.escape((product_title or "Tracked Product")[:60])
+    pins_display = ", ".join(f"<code>{html.escape(p)}</code>" for p in (current_pins or [database.DEFAULT_PINCODE]))
+    keyboard = [
+        [
+            InlineKeyboardButton("1️⃣ 1 PIN", callback_data=f"pincount_{product_id}_1"),
+            InlineKeyboardButton("2️⃣ 2 PINs", callback_data=f"pincount_{product_id}_2"),
+            InlineKeyboardButton("3️⃣ 3 PINs", callback_data=f"pincount_{product_id}_3"),
+        ],
+        [
+            InlineKeyboardButton("✏️ Other (Custom Count)", callback_data=f"pincount_{product_id}_custom"),
+        ],
+    ]
+    text = (
+        f"📍 <b>Set Delivery PIN Code(s) for this Product</b>\n"
+        f"📦 <b>{title_escaped}...</b>\n"
+        f"Current PIN(s): {pins_display}\n\n"
+        f"🔢 <b>How many PIN codes</b> do you want to track for this product?"
+    )
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+def build_pin_step_prompt(product_id: int, product_title: str, target_count: int, collected_pins: list[str]) -> tuple[str, InlineKeyboardMarkup]:
+    """Step 2 prompt: collect PIN #(k) of target_count using presets or Custom input."""
+    title_escaped = html.escape((product_title or "Tracked Product")[:60])
+    step_num = min(len(collected_pins) + 1, target_count)
+    selected_str = (
+        ", ".join(f"<code>{html.escape(p)}</code>" for p in collected_pins)
+        if collected_pins
+        else "<i>None yet</i>"
+    )
+
+    def _btn_label(p: str) -> str:
+        return f"✅ {p}" if p in collected_pins else f"📍 {p}"
+
+    keyboard = [
+        [
+            InlineKeyboardButton(_btn_label(DEFAULT_PRODUCT_PINCODES[0]), callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[0]}"),
+            InlineKeyboardButton(_btn_label(DEFAULT_PRODUCT_PINCODES[1]), callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[1]}"),
+        ],
+        [
+            InlineKeyboardButton(_btn_label(DEFAULT_PRODUCT_PINCODES[2]), callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[2]}"),
+            InlineKeyboardButton("✏️ Enter Custom PIN", callback_data=f"prodpin_{product_id}_custom"),
+        ],
+    ]
+    text = (
+        f"📍 <b>Set PIN Code {step_num} of {target_count}</b>\n"
+        f"📦 <b>{title_escaped}...</b>\n"
+        f"Selected so far: {selected_str}\n\n"
+        f"Tap a preset PIN below or choose <b>✏️ Enter Custom PIN</b>:"
+    )
+    return text, InlineKeyboardMarkup(keyboard)
+
+
 def build_pincode_selector(product_id: int, product_title: str, selected_pins: list[str]) -> tuple[str, InlineKeyboardMarkup]:
-    """Build multi-select PIN code message and keyboard (3 presets + Custom + Check Now)."""
+    """Build multi-select PIN code editor keyboard (3 presets + Custom + Check Now)."""
     pins = database.parse_pincodes(selected_pins) or [database.DEFAULT_PINCODE]
     title_escaped = html.escape((product_title or "Tracked Product")[:60])
 
@@ -279,20 +343,111 @@ def build_pincode_selector(product_id: int, product_title: str, selected_pins: l
     ]
     pins_display = ", ".join(f"<code>{html.escape(p)}</code>" for p in pins)
     text = (
-        f"📍 <b>Set Delivery PIN Code(s) for this Product</b>\n"
+        f"📍 <b>Manage Delivery PIN Code(s)</b>\n"
         f"📦 <b>{title_escaped}...</b>\n"
         f"Selected PIN(s): {pins_display}\n\n"
-        f"Tap one or more PINs below to toggle, choose <b>✏️ Custom</b> to add your own, "
+        f"Tap PINs below to toggle, choose <b>✏️ Custom</b> to add your own, "
         f"then tap <b>🔍 Done &amp; Check Availability</b>:"
     )
     return text, InlineKeyboardMarkup(keyboard)
 
 
 async def send_pincode_followup(message, product_id: int, product_title: str, current_pin: str) -> None:
-    """Send a follow-up prompt after tracking starts so user can pick one or more preset/custom PINs."""
+    """Send Step 1 follow-up after tracking starts asking how many PIN codes to track."""
     pins = database.parse_pincodes(current_pin) or [database.DEFAULT_PINCODE]
-    text, reply_markup = build_pincode_selector(product_id, product_title, pins)
+    text, reply_markup = build_pin_count_prompt(product_id, product_title, pins)
     await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+
+
+async def run_multi_pincode_check_and_reply(message, prod_row: dict, pins: list[str]) -> dict[str, Any]:
+    """Fetch live availability across all selected PINs, persist status, and reply with ALL/SOME/NONE summary."""
+    product_id = prod_row["id"]
+    loading = await message.reply_text(
+        f"🔍 Checking live availability across <b>{len(pins)}</b> PIN code(s): <code>{', '.join(pins)}</code>...",
+        parse_mode=ParseMode.HTML,
+    )
+    results = await asyncio.gather(
+        *(run_blocking(product_service.fetch_product, prod_row["url"], p) for p in pins)
+    )
+    pin_results = dict(zip(pins, results))
+    summary = summarize_multi_pincode(pin_results, prod_row.get("currency", "₹"))
+    if summary["pin_status"]:
+        database.update_product_pincode_status(product_id, summary["pin_status"])
+        any_in_stock = any(summary["pin_status"].values())
+        database.update_product_stock_status(
+            product_id,
+            is_in_stock=any_in_stock,
+            current_price=summary["best_price"] if any_in_stock and summary["best_price"] > 0 else None,
+        )
+
+    title_escaped = html.escape(prod_row["title"][:70])
+    report = (
+        f"{summary['banner']}\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"📦 <b>{title_escaped}...</b>\n\n"
+        f"{summary['summary_line']}\n\n"
+        f"📍 <b>PIN Code Breakdown:</b>\n"
+        f"{summary['lines_text']}\n"
+        f"━━━━━━━━━━━━━━━━━━━"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"🛒 View on {prod_row['platform']}", url=prod_row["url"]),
+            InlineKeyboardButton("📍 Edit PINs", callback_data=f"prodpin_{product_id}_menu"),
+        ]
+    ])
+    await loading.edit_text(report, parse_mode=ParseMode.HTML, reply_markup=kb)
+    return summary
+
+
+async def advance_pin_wizard(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    prod_row: dict,
+    new_pins: list[str],
+    edit_query=None,
+) -> None:
+    """Advance the multi-step PIN wizard when collecting PIN 1..N, and run check once N PINs are set."""
+    product_id = prod_row["id"]
+    user_id = prod_row["user_id"]
+    wizard = context.user_data.get("pin_wizard")
+    if not wizard or wizard.get("product_id") != product_id:
+        return
+
+    collected = list(wizard.get("pins") or [])
+    target_count = int(wizard.get("target_count") or 1)
+    for p in new_pins:
+        if p not in collected and len(collected) < target_count:
+            collected.append(p)
+    wizard["pins"] = collected
+
+    if len(collected) < target_count:
+        text, reply_markup = build_pin_step_prompt(product_id, prod_row["title"], target_count, collected)
+        if edit_query:
+            try:
+                await edit_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+                return
+            except Exception:
+                pass
+        await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+        return
+
+    # All N PIN codes collected!
+    context.user_data.pop("pin_wizard", None)
+    context.user_data.pop("awaiting_custom_pin", None)
+    database.update_product_pincode(product_id, collected, user_id=user_id)
+
+    pins_str = ", ".join(f"<code>{html.escape(p)}</code>" for p in collected)
+    saved_msg = f"✅ <b>All {len(collected)} PIN code(s) saved for this product:</b> {pins_str}"
+    if edit_query:
+        try:
+            await edit_query.edit_message_text(saved_msg, parse_mode=ParseMode.HTML)
+        except Exception:
+            await message.reply_text(saved_msg, parse_mode=ParseMode.HTML)
+    else:
+        await message.reply_text(saved_msg, parse_mode=ParseMode.HTML)
+
+    await run_multi_pincode_check_and_reply(message, prod_row, collected)
 
 
 def summarize_multi_pincode(pin_results: dict[str, dict | None], currency: str = "₹") -> dict[str, Any]:
@@ -566,7 +721,7 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     loading_msg = await update.message.reply_text(f"🔍 Fetching details for PIN <code>{user_pin}</code>... Please wait a moment.", parse_mode=ParseMode.HTML)
 
     # Run scraper in thread pool to prevent blocking asyncio event loop
-    product = await asyncio.to_thread(product_service.fetch_product, url, user_pin)
+    product = await run_blocking(product_service.fetch_product, url, user_pin)
     if not product:
         await loading_msg.edit_text(
             "❌ <b>Could not extract details from this link.</b>\n\n"
@@ -841,7 +996,7 @@ async def offers_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"🔍 Fetching live bank & card offers (📍 PIN: <code>{target_pin}</code>)...",
         parse_mode=ParseMode.HTML,
     )
-    product = await asyncio.to_thread(product_service.fetch_product, target_url, target_pin)
+    product = await run_blocking(product_service.fetch_product, target_url, target_pin)
     if not product:
         await loading.edit_text(
             "❌ Could not fetch live details/offers for this product link right now. Please try again shortly.",
@@ -922,7 +1077,7 @@ async def sellers_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"🔍 Fetching seller details (📍 PIN: <code>{target_pin}</code>)...",
         parse_mode=ParseMode.HTML,
     )
-    seller_data = await asyncio.to_thread(product_service.fetch_sellers, target_url, target_pin)
+    seller_data = await run_blocking(product_service.fetch_sellers, target_url, target_pin)
     if not seller_data:
         await loading.edit_text(
             "❌ Could not fetch seller details for this product link right now. Please try again shortly.",
@@ -995,7 +1150,40 @@ async def handle_url_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     raw_text = update.message.text.strip()
     user = update.effective_user
 
-    # Check if user is replying to a Custom PIN prompt for a specific product
+    # 1. Check if user is replying to a Custom PIN Count prompt
+    awaiting_count = context.user_data.get("awaiting_pin_count")
+    if awaiting_count and user:
+        if raw_text.lower() == "cancel":
+            context.user_data.pop("awaiting_pin_count", None)
+            await update.message.reply_text("❌ Cancelled. Keeping the existing PIN(s).", parse_mode=ParseMode.HTML)
+            return
+        if product_service.detect_platform(raw_text) != "Unknown":
+            context.user_data.pop("awaiting_pin_count", None)
+        else:
+            if not raw_text.isdigit() or not (1 <= int(raw_text) <= 10):
+                await update.message.reply_text(
+                    "❌ Please enter a valid number between <code>1</code> and <code>10</code> (e.g. <code>4</code>), or type <code>cancel</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            count = int(raw_text)
+            prod_id = awaiting_count["product_id"]
+            context.user_data.pop("awaiting_pin_count", None)
+            prod_row = database.get_product_by_id(prod_id, user_id=user.id)
+            if not prod_row:
+                await update.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
+                return
+            context.user_data["pin_wizard"] = {
+                "product_id": prod_id,
+                "user_id": user.id,
+                "target_count": count,
+                "pins": [],
+            }
+            text, reply_markup = build_pin_step_prompt(prod_id, prod_row["title"], count, [])
+            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+            return
+
+    # 2. Check if user is replying to a Custom PIN prompt for a specific product
     awaiting = context.user_data.get("awaiting_custom_pin")
     if awaiting and user:
         if raw_text.lower() == "cancel":
@@ -1022,10 +1210,15 @@ async def handle_url_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 await update.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
                 return
 
+            context.user_data.pop("awaiting_custom_pin", None)
+            wizard = context.user_data.get("pin_wizard")
+            if wizard and wizard.get("product_id") == prod_id:
+                await advance_pin_wizard(update.message, context, prod_row, entered_pins)
+                return
+
             existing_pins = prod_row.get("pincodes") or []
             merged_pins = database.parse_pincodes(existing_pins + entered_pins)
             updated = database.update_product_pincode(prod_id, merged_pins, user_id=user.id)
-            context.user_data.pop("awaiting_custom_pin", None)
             if updated:
                 pins_str = ", ".join(f"<code>{p}</code>" for p in merged_pins)
                 kb = InlineKeyboardMarkup([
@@ -1054,7 +1247,7 @@ async def handle_url_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     loading = await update.message.reply_text(f"🔎 {platform} link detected! Checking live price for PIN <code>{user_pin}</code>...", parse_mode=ParseMode.HTML)
 
     # Run scraper in thread pool with full seller pricing enabled for default preview card
-    product = await asyncio.to_thread(product_service.fetch_product, raw_text, user_pin, True)
+    product = await run_blocking(product_service.fetch_product, raw_text, user_pin, True)
     if not product:
         await loading.edit_text(
             f"❌ <b>Could not extract details from this {platform} link.</b>\n\n"
@@ -1292,6 +1485,48 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
         await send_pincode_followup(query.message, product_id, product["title"], user_pin)
 
+    elif data.startswith("pincount_"):
+        rest = data[len("pincount_"):]
+        try:
+            prod_id_str, choice = rest.rsplit("_", 1)
+            product_id = int(prod_id_str)
+        except ValueError:
+            return
+
+        prod_row = database.get_product_by_id(product_id, user_id=query.from_user.id)
+        if not prod_row:
+            await query.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
+            return
+
+        if choice == "custom":
+            context.user_data["awaiting_pin_count"] = {
+                "product_id": product_id,
+                "user_id": query.from_user.id,
+            }
+            await query.message.reply_text(
+                "🔢 <b>How many PIN codes do you want to track?</b>\n\n"
+                "Reply with a number between <code>1</code> and <code>10</code> (e.g. <code>4</code>), or type <code>cancel</code>.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=ForceReply(selective=True, input_field_placeholder="Enter count (e.g. 4)"),
+            )
+            return
+
+        if not choice.isdigit() or not (1 <= int(choice) <= 10):
+            return
+
+        count = int(choice)
+        context.user_data["pin_wizard"] = {
+            "product_id": product_id,
+            "user_id": query.from_user.id,
+            "target_count": count,
+            "pins": [],
+        }
+        text, reply_markup = build_pin_step_prompt(product_id, prod_row["title"], count, [])
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+        except Exception:
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+
     elif data.startswith("prodpin_"):
         rest = data[len("prodpin_"):]
         try:
@@ -1306,6 +1541,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         if choice == "menu":
+            context.user_data.pop("pin_wizard", None)
             text, reply_markup = build_pincode_selector(product_id, prod_row["title"], prod_row.get("pincodes") or [])
             await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
             return
@@ -1315,55 +1551,40 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 "product_id": product_id,
                 "user_id": query.from_user.id,
             }
+            wizard = context.user_data.get("pin_wizard")
+            if wizard and wizard.get("product_id") == product_id:
+                step_num = min(len(wizard.get("pins") or []) + 1, wizard.get("target_count") or 1)
+                prompt_msg = (
+                    f"✏️ <b>Enter Custom PIN Code ({step_num} of {wizard['target_count']})</b>\n\n"
+                    f"Reply with a <b>6-digit PIN code</b> (e.g. <code>110001</code>) or type <code>cancel</code>."
+                )
+            else:
+                prompt_msg = (
+                    "✏️ <b>Enter Custom Delivery PIN Code(s)</b>\n\n"
+                    "Reply with one or more <b>6-digit PIN codes</b> separated by comma or space "
+                    "(e.g. <code>110001</code> or <code>110001, 560001</code>), or type <code>cancel</code>."
+                )
             await query.message.reply_text(
-                "✏️ <b>Enter Custom Delivery PIN Code(s)</b>\n\n"
-                "Reply with one or more <b>6-digit PIN codes</b> separated by comma or space "
-                "(e.g. <code>110001</code> or <code>110001, 560001</code>), or type <code>cancel</code>.",
+                prompt_msg,
                 parse_mode=ParseMode.HTML,
-                reply_markup=ForceReply(selective=True, input_field_placeholder="e.g. 110001, 560001"),
+                reply_markup=ForceReply(selective=True, input_field_placeholder="e.g. 110001"),
             )
             return
 
         if choice == "done":
             pins = prod_row.get("pincodes") or [database.DEFAULT_PINCODE]
-            loading = await query.message.reply_text(
-                f"🔍 Checking live availability across <b>{len(pins)}</b> PIN code(s): <code>{', '.join(pins)}</code>...",
-                parse_mode=ParseMode.HTML,
-            )
-            results = await asyncio.gather(
-                *(asyncio.to_thread(product_service.fetch_product, prod_row["url"], p) for p in pins)
-            )
-            pin_results = dict(zip(pins, results))
-            summary = summarize_multi_pincode(pin_results, prod_row.get("currency", "₹"))
-            if summary["pin_status"]:
-                database.update_product_pincode_status(product_id, summary["pin_status"])
-                any_in_stock = any(summary["pin_status"].values())
-                database.update_product_stock_status(
-                    product_id,
-                    is_in_stock=any_in_stock,
-                    current_price=summary["best_price"] if any_in_stock and summary["best_price"] > 0 else None,
-                )
-
-            title_escaped = html.escape(prod_row["title"][:70])
-            report = (
-                f"{summary['banner']}\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>{title_escaped}...</b>\n\n"
-                f"{summary['summary_line']}\n\n"
-                f"📍 <b>PIN Code Breakdown:</b>\n"
-                f"{summary['lines_text']}\n"
-                f"━━━━━━━━━━━━━━━━━━━"
-            )
-            kb = InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton(f"🛒 View on {prod_row['platform']}", url=prod_row["url"]),
-                    InlineKeyboardButton("📍 Edit PINs", callback_data=f"prodpin_{product_id}_menu"),
-                ]
-            ])
-            await loading.edit_text(report, parse_mode=ParseMode.HTML, reply_markup=kb)
+            await run_multi_pincode_check_and_reply(query.message, prod_row, pins)
             return
 
         if not re.match(r"^\d{6}$", choice):
+            return
+
+        wizard = context.user_data.get("pin_wizard")
+        if wizard and wizard.get("product_id") == product_id:
+            if choice in (wizard.get("pins") or []):
+                await query.answer(f"PIN {choice} already selected! Pick another or tap Enter Custom PIN.", show_alert=True)
+                return
+            await advance_pin_wizard(query.message, context, prod_row, [choice], edit_query=query)
             return
 
         current_pins = prod_row.get("pincodes") or []
@@ -1396,12 +1617,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await query.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
             return
 
-        target_pin = target_prod.get("pincode") or database.get_user_pincode(query.from_user.id)
+        target_pins = target_prod.get("pincodes") or database.parse_pincodes(target_prod.get("pincode"))
+        target_pin = target_pins[0] if target_pins else database.get_user_pincode(query.from_user.id)
         loading = await query.message.reply_text(
             f"🔍 Fetching live bank & card offers (📍 PIN: <code>{target_pin}</code>)...",
             parse_mode=ParseMode.HTML,
         )
-        live_prod = await asyncio.to_thread(product_service.fetch_product, target_prod["url"], target_pin)
+        live_prod = await run_blocking(product_service.fetch_product, target_prod["url"], target_pin)
         if not live_prod:
             await loading.edit_text(
                 "❌ Could not fetch live offers for this product right now. Please try again shortly.",
@@ -1423,12 +1645,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await query.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
             return
 
-        target_pin = target_prod.get("pincode") or database.get_user_pincode(query.from_user.id)
+        target_pins = target_prod.get("pincodes") or database.parse_pincodes(target_prod.get("pincode"))
+        target_pin = target_pins[0] if target_pins else database.get_user_pincode(query.from_user.id)
         loading = await query.message.reply_text(
             f"🔍 Fetching seller details (📍 PIN: <code>{target_pin}</code>)...",
             parse_mode=ParseMode.HTML,
         )
-        seller_data = await asyncio.to_thread(product_service.fetch_sellers, target_prod["url"], target_pin)
+        seller_data = await run_blocking(product_service.fetch_sellers, target_prod["url"], target_pin)
         if not seller_data:
             await loading.edit_text(
                 "❌ Could not fetch seller details for this product right now. Please try again shortly.",
@@ -1565,7 +1788,7 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     fetch_cache: Dict[tuple, Optional[dict]] = {}
     for (platform_key, item_key, pin_key), fetch_url in unique_fetches.items():
         try:
-            prod_data = await asyncio.to_thread(product_service.fetch_product, fetch_url, pin_key)
+            prod_data = await run_blocking(product_service.fetch_product, fetch_url, pin_key)
             fetch_cache[(platform_key, item_key, pin_key)] = prod_data
             await asyncio.sleep(random.uniform(1.5, 3.5))
         except Exception as e:

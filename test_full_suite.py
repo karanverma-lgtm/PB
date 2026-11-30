@@ -354,6 +354,109 @@ def run_tests():
     assert s_none["tier"] == "none" and "OUT OF STOCK ON ALL PIN CODES" in s_none["banner"]
     print("  ✅ Multi-pincode storage, status tracking, and ALL/SOME/NONE availability summaries verified.")
 
+    # Test Count-First PIN Wizard & End-to-End Multi-PIN Notification Triggers in check_prices_job
+    cnt_text, cnt_kb = bot.build_pin_count_prompt(test_prod_id, "Test Product", ["121002"])
+    cnt_cbs = [btn.callback_data for row in cnt_kb.inline_keyboard for btn in row]
+    assert f"pincount_{test_prod_id}_1" in cnt_cbs and f"pincount_{test_prod_id}_2" in cnt_cbs and f"pincount_{test_prod_id}_custom" in cnt_cbs
+    step_text, step_kb = bot.build_pin_step_prompt(test_prod_id, "Test Product", 2, ["121002"])
+    assert "Set PIN Code 2 of 2" in step_text and "121002" in step_text
+
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    async def _verify_multi_pin_notifications():
+        sent_messages = []
+
+        class _FakeBot:
+            async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+                sent_messages.append(text)
+            async def send_photo(self, chat_id, photo, caption, parse_mode=None, reply_markup=None):
+                sent_messages.append(caption)
+
+        fake_ctx = MagicMock()
+        fake_ctx.bot = _FakeBot()
+
+        # Isolate active product for clean job simulation
+        database.clear_user_products(test_user_id)
+        e2e_pid = database.add_tracked_product(
+            user_id=test_user_id,
+            chat_id=test_user_id,
+            platform="Amazon",
+            item_id="B0TESTMULTI1",
+            title="Test Multi-PIN Phone",
+            url="https://www.amazon.in/dp/B0TESTMULTI1",
+            image_url=None,
+            target_price=50000.0,
+            current_price=60000.0,
+            currency="₹",
+            pincode="121002,125103",
+            is_in_stock=True,
+            offers=["Old Offer"],
+        )
+
+        orig_fetch = product_service.fetch_product
+        orig_get_all = database.get_all_active_products
+        database.get_all_active_products = lambda: [p for p in orig_get_all() if p["id"] == e2e_pid]
+        try:
+            # 1. Partial Availability (SOME PINs) + Offer Change
+            def _mock_some(url, pin=None, include_all_sellers=False):
+                return {
+                    "platform": "Amazon", "platform_badge": "📦 Amazon", "item_id": "B0TESTMULTI1",
+                    "title": "Test Multi-PIN Phone", "url": url, "image_url": None,
+                    "price": 58000.0 if pin == "121002" else 0.0, "currency": "₹",
+                    "in_stock": (pin == "121002"), "offers": ["10% Instant Discount on HDFC Cards"],
+                }
+            product_service.fetch_product = _mock_some
+            await bot.check_prices_job(fake_ctx)
+            assert any("AVAILABLE ON SOME PIN CODES" in m for m in sent_messages), f"Missing SOME PINs alert: {sent_messages}"
+            assert any("NEW OFFER / DEAL ALERT" in m for m in sent_messages), f"Missing Offer alert: {sent_messages}"
+
+            # 2. All PINs In Stock (Back-in-Stock on 125103)
+            sent_messages.clear()
+            def _mock_all(url, pin=None, include_all_sellers=False):
+                return {
+                    "platform": "Amazon", "platform_badge": "📦 Amazon", "item_id": "B0TESTMULTI1",
+                    "title": "Test Multi-PIN Phone", "url": url, "image_url": None,
+                    "price": 58000.0, "currency": "₹",
+                    "in_stock": True, "offers": ["10% Instant Discount on HDFC Cards"],
+                }
+            product_service.fetch_product = _mock_all
+            await bot.check_prices_job(fake_ctx)
+            assert any("AVAILABLE ON ALL PIN CODES" in m for m in sent_messages), f"Missing ALL PINs alert: {sent_messages}"
+
+            # 3. All PINs Out of Stock
+            sent_messages.clear()
+            def _mock_none(url, pin=None, include_all_sellers=False):
+                return {
+                    "platform": "Amazon", "platform_badge": "📦 Amazon", "item_id": "B0TESTMULTI1",
+                    "title": "Test Multi-PIN Phone", "url": url, "image_url": None,
+                    "price": 0.0, "currency": "₹",
+                    "in_stock": False, "offers": ["10% Instant Discount on HDFC Cards"],
+                }
+            product_service.fetch_product = _mock_none
+            await bot.check_prices_job(fake_ctx)
+            assert any("OUT OF STOCK ON ALL PIN CODES" in m for m in sent_messages), f"Missing OOS ALL alert: {sent_messages}"
+
+            # 4. Target Price Drop Reached
+            sent_messages.clear()
+            def _mock_drop(url, pin=None, include_all_sellers=False):
+                return {
+                    "platform": "Amazon", "platform_badge": "📦 Amazon", "item_id": "B0TESTMULTI1",
+                    "title": "Test Multi-PIN Phone", "url": url, "image_url": None,
+                    "price": 48000.0, "currency": "₹",
+                    "in_stock": True, "offers": ["10% Instant Discount on HDFC Cards"],
+                }
+            product_service.fetch_product = _mock_drop
+            await bot.check_prices_job(fake_ctx)
+            assert any("PRICE DROP TARGET REACHED" in m for m in sent_messages), f"Missing Price Drop alert: {sent_messages}"
+        finally:
+            product_service.fetch_product = orig_fetch
+            database.get_all_active_products = orig_get_all
+            database.clear_user_products(test_user_id)
+
+    asyncio.run(_verify_multi_pin_notifications())
+    print("  ✅ Count-first PIN wizard & end-to-end multi-PIN triggers (In-Stock, OOS, Price Drop, Offer Change) verified.")
+
     # Cleanup test user entries
     database.clear_user_products(test_user_id)
     print("  ✅ Cleanup completed.")
