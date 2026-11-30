@@ -101,6 +101,13 @@ def run_tests():
     assert amz_parsed["in_stock"] is False, f"Expected in_stock=False, got {amz_parsed['in_stock']}"
     print("  ✅ Amazon Out-of-Stock detected correctly from 'Currently unavailable'.")
 
+    # Amazon PIN-Specific Undeliverable Soup
+    amz_pin_oos_html = '<html><body><span id="productTitle">Apple MacBook Neo</span><span class="a-price-whole">71,890</span><div id="mir-layout-DELIVERY_BLOCK">This item cannot be shipped to your selected delivery location. Please choose a different delivery location.</div><div id="glow-ingress-line2">Noida 201301</div></body></html>'
+    amz_pin_parsed = product_service.parse_amazon_soup(BeautifulSoup(amz_pin_oos_html, "html.parser"), "B0GR64G4H6", "https://www.amazon.in/dp/B0GR64G4H6", pincode="201301")
+    assert amz_pin_parsed is not None and amz_pin_parsed["in_stock"] is False, f"Expected PIN-undeliverable in_stock=False, got {amz_pin_parsed}"
+    assert amz_pin_parsed.get("delivery_location") == "Noida 201301", f"Unexpected delivery_location: {amz_pin_parsed.get('delivery_location')}"
+    print("  ✅ Amazon PIN-specific undeliverability & Glow delivery_location parsing verified.")
+
     # Flipkart OOS Soup
     fk_oos_html = '<html><head><title>Pixel 8 Pro - Flipkart</title></head><body><span class="VU-ZEz">Google Pixel 8 Pro</span><div>CURRENTLY OUT OF STOCK</div><button>NOTIFY ME</button></body></html>'
     fk_parsed = product_service.parse_flipkart_soup(BeautifulSoup(fk_oos_html, "html.parser"), "https://flipkart.com/p/itm123")

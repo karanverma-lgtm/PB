@@ -19,6 +19,7 @@ and robust selector cascading to reliably extract live prices, titles, images, a
 from __future__ import annotations
 
 import os
+import html as _html
 import json
 import re
 import time
@@ -729,10 +730,17 @@ def parse_amazon_soup(soup: BeautifulSoup, asin: str, canonical_url: str, pincod
                 if val > 0:
                     price = val
 
-    # Availability / Out-of-Stock Detection for Amazon
+    # Availability / Out-of-Stock & PIN-Specific Undeliverability Detection for Amazon
     is_in_stock = True
     avail_elem = soup.find("div", id="availability") or soup.find("div", id="outOfStock") or soup.find("div", id="availabilityInsideBuyBox_feature_div")
     avail_text = avail_elem.get_text(separator=" ", strip=True).lower() if avail_elem else ""
+
+    delivery_block_parts = []
+    for d_sel in ("#mir-layout-DELIVERY_BLOCK", "#deliveryBlockMessage", "#ddmDeliveryMessage", "#exports_desktop_outOfStock_buybox_message_feature_div"):
+        d_el = soup.select_one(d_sel)
+        if d_el:
+            delivery_block_parts.append(d_el.get_text(separator=" ", strip=True).lower())
+    delivery_text = " ".join(delivery_block_parts)
 
     oos_keywords = [
         "currently unavailable",
@@ -741,10 +749,30 @@ def parse_amazon_soup(soup: BeautifulSoup, asin: str, canonical_url: str, pincod
         "out of stock",
         "item is unavailable",
     ]
+    undeliverable_keywords = [
+        "cannot be shipped to your selected delivery location",
+        "cannot be dispatched to your selected delivery location",
+        "item cannot be shipped to",
+        "cannot be delivered to",
+        "not deliverable to",
+        "not available for delivery to",
+    ]
     if any(kw in avail_text for kw in oos_keywords):
+        is_in_stock = False
+    elif any(kw in delivery_text for kw in undeliverable_keywords) or any(kw in avail_text for kw in undeliverable_keywords):
         is_in_stock = False
     elif "schema.org/outofstock" in str(soup).lower():
         is_in_stock = False
+
+    # Capture Amazon's active Glow delivery location label (e.g. "Noida 201301")
+    glow_label = None
+    for g_sel in ("#contextualIngressPtLabel_deliveryShortLine", "#glow-ingress-line2"):
+        g_el = soup.select_one(g_sel)
+        if g_el:
+            g_txt = " ".join(g_el.get_text(" ", strip=True).split()).replace("\u200c", "").strip()
+            if g_txt and "update location" not in g_txt.lower():
+                glow_label = g_txt
+                break
 
     # If price was not found, check page text for out of stock signals
     if price is None:
@@ -784,11 +812,82 @@ def parse_amazon_soup(soup: BeautifulSoup, asin: str, canonical_url: str, pincod
         "url": canonical_url,
         "image_url": img_url,
         "pincode": str(pincode or "110001"),
+        "delivery_location": glow_label,
         "in_stock": is_in_stock,
         "offers": offers,
         "seller": seller,
         "other_sellers_url": other_sellers_url,
     }
+
+
+def _apply_amazon_glow_pincode(
+    sess: requests.Session,
+    domain: str,
+    pincode: Optional[str],
+    initial_html: str,
+    referer_url: str,
+) -> bool:
+    """Switch Amazon India delivery location to the exact 6-digit PIN via Glow address-change API."""
+    pin = str(pincode or "").strip()
+    if not (pin.isdigit() and len(pin) == 6 and "amazon.in" in domain.lower()):
+        return False
+
+    try:
+        # Skip if page already reflects this PIN in Glow ingress
+        if re.search(rf"(?:Deliver(?:ing)? to|glow-ingress-line2[^>]*>)[^<]{{0,40}}\b{re.escape(pin)}\b", initial_html, re.IGNORECASE):
+            return False
+
+        raw = _html.unescape(initial_html)
+        m_glow = re.search(
+            r'ajaxHeaders["\']\s*:\s*\{\s*["\']anti-csrftoken-a2z["\']\s*:\s*["\']([^"\']+)["\']',
+            raw,
+        )
+        if not m_glow:
+            return False
+
+        glow_token = m_glow.group(1)
+        modal_url = (
+            f"https://www.{domain}/portal-migration/hz/glow/get-rendered-address-selections"
+            "?deviceType=desktop&pageType=Detail&storeContext=pc&actionSource=desktop-modal"
+        )
+        r_modal = sess.get(
+            modal_url,
+            headers={
+                "anti-csrftoken-a2z": glow_token,
+                "x-requested-with": "XMLHttpRequest",
+                "referer": referer_url,
+            },
+            timeout=10,
+        )
+        post_token = glow_token
+        if r_modal.status_code == 200 and r_modal.text:
+            m_post_tok = re.search(r'CSRF_TOKEN\s*:\s*["\']([^"\']+)["\']', r_modal.text)
+            if m_post_tok:
+                post_token = m_post_tok.group(1)
+
+        r_post = sess.post(
+            f"https://www.{domain}/portal-migration/hz/glow/address-change?actionSource=glow",
+            data={
+                "locationType": "LOCATION_INPUT",
+                "zipCode": pin,
+                "storeContext": "generic",
+                "deviceType": "web",
+                "pageType": "Detail",
+                "actionSource": "glow",
+            },
+            headers={
+                "anti-csrftoken-a2z": post_token,
+                "x-requested-with": "XMLHttpRequest",
+                "referer": referer_url,
+            },
+            timeout=10,
+        )
+        if r_post.status_code == 200 and ('"isAddressUpdated":1' in r_post.text or '"successful":1' in r_post.text):
+            logger.debug(f"Amazon Glow PIN switched cleanly to {pin}")
+            return True
+    except Exception as e:
+        logger.debug(f"Amazon Glow PIN switch failed for {pin}: {e}")
+    return False
 
 
 def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -832,13 +931,23 @@ def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Opt
                 except Exception:
                     pass
 
-                for target_url in (mobile_url, canonical_url):
+                # Prefer desktop canonical URL first when switching Amazon India PIN via Glow
+                want_glow = bool(pincode and str(pincode).strip().isdigit() and len(str(pincode).strip()) == 6 and "amazon.in" in domain)
+                url_order = (canonical_url, mobile_url) if want_glow else (mobile_url, canonical_url)
+
+                for target_url in url_order:
                     r = sess.get(target_url, headers=hdrs, timeout=15)
                     if r.status_code == 200:
                         if "api-services-support@amazon.com" in r.text or "validateCaptcha" in r.text:
                             logger.warning(f"Amazon CAPTCHA on {target_url} ({imp}, proxy={bool(px)}), trying next profile...")
                             continue
-                        soup = BeautifulSoup(r.text, "html.parser")
+                        page_html = r.text
+                        if want_glow and target_url == canonical_url:
+                            if _apply_amazon_glow_pincode(sess, domain, pincode, page_html, canonical_url):
+                                r_loc = sess.get(canonical_url, headers=hdrs, timeout=15)
+                                if r_loc.status_code == 200 and "validateCaptcha" not in r_loc.text:
+                                    page_html = r_loc.text
+                        soup = BeautifulSoup(page_html, "html.parser")
                         parsed = parse_amazon_soup(soup, asin, canonical_url, pincode=pincode)
                         if parsed:
                             return parsed
