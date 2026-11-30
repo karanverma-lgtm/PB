@@ -256,26 +256,112 @@ def build_sellers_message(seller_data: dict, user_pin: str) -> tuple[str, Inline
     return text, InlineKeyboardMarkup(keyboard)
 
 
-async def send_pincode_followup(message, product_id: int, product_title: str, current_pin: str) -> None:
-    """Send a follow-up prompt after tracking starts so user can pick a preset or custom PIN for that product."""
+def build_pincode_selector(product_id: int, product_title: str, selected_pins: list[str]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build multi-select PIN code message and keyboard (3 presets + Custom + Check Now)."""
+    pins = database.parse_pincodes(selected_pins) or [database.DEFAULT_PINCODE]
     title_escaped = html.escape((product_title or "Tracked Product")[:60])
+
+    def _btn_label(p: str) -> str:
+        return f"✅ {p}" if p in pins else f"📍 {p}"
+
     keyboard = [
         [
-            InlineKeyboardButton(f"📍 {DEFAULT_PRODUCT_PINCODES[0]}", callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[0]}"),
-            InlineKeyboardButton(f"📍 {DEFAULT_PRODUCT_PINCODES[1]}", callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[1]}"),
+            InlineKeyboardButton(_btn_label(DEFAULT_PRODUCT_PINCODES[0]), callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[0]}"),
+            InlineKeyboardButton(_btn_label(DEFAULT_PRODUCT_PINCODES[1]), callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[1]}"),
         ],
         [
-            InlineKeyboardButton(f"📍 {DEFAULT_PRODUCT_PINCODES[2]}", callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[2]}"),
+            InlineKeyboardButton(_btn_label(DEFAULT_PRODUCT_PINCODES[2]), callback_data=f"prodpin_{product_id}_{DEFAULT_PRODUCT_PINCODES[2]}"),
             InlineKeyboardButton("✏️ Custom", callback_data=f"prodpin_{product_id}_custom"),
         ],
+        [
+            InlineKeyboardButton("🔍 Done & Check Availability", callback_data=f"prodpin_{product_id}_done"),
+        ],
     ]
+    pins_display = ", ".join(f"<code>{html.escape(p)}</code>" for p in pins)
     text = (
-        f"📍 <b>Set Delivery PIN Code for this Product</b>\n"
+        f"📍 <b>Set Delivery PIN Code(s) for this Product</b>\n"
         f"📦 <b>{title_escaped}...</b>\n"
-        f"Current PIN: <code>{html.escape(str(current_pin))}</code>\n\n"
-        f"Choose a default PIN below or tap <b>✏️ Custom</b> to enter your own 6-digit PIN:"
+        f"Selected PIN(s): {pins_display}\n\n"
+        f"Tap one or more PINs below to toggle, choose <b>✏️ Custom</b> to add your own, "
+        f"then tap <b>🔍 Done &amp; Check Availability</b>:"
     )
-    await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(keyboard))
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+async def send_pincode_followup(message, product_id: int, product_title: str, current_pin: str) -> None:
+    """Send a follow-up prompt after tracking starts so user can pick one or more preset/custom PINs."""
+    pins = database.parse_pincodes(current_pin) or [database.DEFAULT_PINCODE]
+    text, reply_markup = build_pincode_selector(product_id, product_title, pins)
+    await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+
+
+def summarize_multi_pincode(pin_results: dict[str, dict | None], currency: str = "₹") -> dict[str, Any]:
+    """Summarize availability across multiple pincodes into status tier (all/some/none) and formatted lines."""
+    in_stock_pins: list[str] = []
+    oos_pins: list[str] = []
+    failed_pins: list[str] = []
+    lines: list[str] = []
+    best_price: Optional[float] = None
+    best_data: Optional[dict] = None
+    pin_status: dict[str, bool] = {}
+
+    for pin, data in pin_results.items():
+        if not data:
+            failed_pins.append(pin)
+            lines.append(f"• ⚠️ <code>{html.escape(pin)}</code> — <i>Could not verify right now</i>")
+            continue
+        is_in = bool(data.get("in_stock", True))
+        pin_status[pin] = is_in
+        p_price = data.get("price") or 0.0
+        p_curr = data.get("currency") or currency
+        if is_in:
+            in_stock_pins.append(pin)
+            price_txt = f" (<code>{p_curr}{p_price:,.2f}</code>)" if p_price > 0 else ""
+            lines.append(f"• ✅ <code>{html.escape(pin)}</code> — <b>In Stock</b>{price_txt}")
+            if p_price > 0 and (best_price is None or p_price < best_price):
+                best_price = p_price
+                best_data = data
+            elif best_data is None:
+                best_data = data
+        else:
+            oos_pins.append(pin)
+            lines.append(f"• ❌ <code>{html.escape(pin)}</code> — <b>Out of Stock</b>")
+            if best_data is None:
+                best_data = data
+
+    total_checked = len(in_stock_pins) + len(oos_pins)
+    if total_checked == 0:
+        tier = "unknown"
+        banner = "⚠️ <b>COULD NOT VERIFY PIN CODE AVAILABILITY</b>"
+        summary_line = "Please try again shortly."
+    elif len(in_stock_pins) == total_checked:
+        tier = "all"
+        banner = "🟢🎉 <b>AVAILABLE ON ALL PIN CODES!</b> 🎉🟢"
+        summary_line = f"✅ In Stock on all <b>{total_checked}/{total_checked}</b> selected PIN code(s)."
+    elif len(in_stock_pins) > 0:
+        tier = "some"
+        banner = "🟡📦 <b>AVAILABLE ON SOME PIN CODES!</b> 📦🟡"
+        summary_line = (
+            f"✅ In Stock on <b>{len(in_stock_pins)}/{total_checked}</b> PIN(s): <code>{', '.join(in_stock_pins)}</code>\n"
+            f"❌ Out of Stock on: <code>{', '.join(oos_pins)}</code>"
+        )
+    else:
+        tier = "none"
+        banner = "🔴🚨 <b>OUT OF STOCK ON ALL PIN CODES!</b> 🚨🔴"
+        summary_line = f"❌ Currently Out of Stock on all <b>{total_checked}/{total_checked}</b> selected PIN code(s)."
+
+    return {
+        "tier": tier,
+        "banner": banner,
+        "summary_line": summary_line,
+        "lines_text": "\n".join(lines),
+        "in_stock_pins": in_stock_pins,
+        "oos_pins": oos_pins,
+        "failed_pins": failed_pins,
+        "pin_status": pin_status,
+        "best_price": best_price or 0.0,
+        "best_data": best_data,
+    }
 
 
 # ---------------------------------------------------------
@@ -636,7 +722,8 @@ async def list_products_command(update: Update, context: ContextTypes.DEFAULT_TY
         platform_icon = icons.get(p.get("platform"), "🏷️")
         p_title = html.escape(p["title"][:38])
         safe_url = html.escape(p["url"])
-        p_pin = p.get("pincode") or "110001"
+        p_pins = p.get("pincodes") or database.parse_pincodes(p.get("pincode")) or ["110001"]
+        p_pin = ", ".join(p_pins)
         is_stock = p.get("is_in_stock", 1)
 
         if not is_stock:
@@ -658,6 +745,7 @@ async def list_products_command(update: Update, context: ContextTypes.DEFAULT_TY
             InlineKeyboardButton(f"🛒 #{num} View", url=p["url"]),
             InlineKeyboardButton(f"💳 #{num} Offers", callback_data=f"offers_{p['id']}"),
             InlineKeyboardButton(f"🏬 #{num} Sellers", callback_data=f"sellers_{p['id']}"),
+            InlineKeyboardButton(f"📍 #{num} PINs", callback_data=f"prodpin_{p['id']}_menu"),
             InlineKeyboardButton(f"❌ Stop #{num}", callback_data=f"del_{p['id']}"),
         ]
 
@@ -912,27 +1000,46 @@ async def handle_url_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if awaiting and user:
         if raw_text.lower() == "cancel":
             context.user_data.pop("awaiting_custom_pin", None)
-            await update.message.reply_text("❌ Custom PIN update cancelled. Keeping the existing PIN.", parse_mode=ParseMode.HTML)
+            await update.message.reply_text("❌ Custom PIN update cancelled. Keeping the existing PIN(s).", parse_mode=ParseMode.HTML)
             return
         if product_service.detect_platform(raw_text) != "Unknown":
             # User pasted a new product link instead; clear custom PIN prompt and proceed normally
             context.user_data.pop("awaiting_custom_pin", None)
-        elif not re.match(r"^\d{6}$", raw_text):
-            await update.message.reply_text(
-                "❌ <b>Invalid PIN code!</b>\n\n"
-                "Please enter a valid <b>6-digit</b> Indian PIN code (e.g. <code>121002</code>), or type <code>cancel</code>.",
-                parse_mode=ParseMode.HTML,
-            )
-            return
         else:
+            entered_pins = database.parse_pincodes(raw_text)
+            if not entered_pins:
+                await update.message.reply_text(
+                    "❌ <b>Invalid PIN code!</b>\n\n"
+                    "Please enter one or more valid <b>6-digit</b> Indian PIN codes (e.g. <code>110001</code> or <code>110001, 560001</code>), or type <code>cancel</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
             prod_id = awaiting["product_id"]
-            updated = database.update_product_pincode(prod_id, raw_text, user_id=user.id)
+            prod_row = database.get_product_by_id(prod_id, user_id=user.id)
+            if not prod_row:
+                context.user_data.pop("awaiting_custom_pin", None)
+                await update.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
+                return
+
+            existing_pins = prod_row.get("pincodes") or []
+            merged_pins = database.parse_pincodes(existing_pins + entered_pins)
+            updated = database.update_product_pincode(prod_id, merged_pins, user_id=user.id)
             context.user_data.pop("awaiting_custom_pin", None)
             if updated:
+                pins_str = ", ".join(f"<code>{p}</code>" for p in merged_pins)
+                kb = InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton("🔍 Check Availability Now", callback_data=f"prodpin_{prod_id}_done"),
+                        InlineKeyboardButton("📍 Edit PINs", callback_data=f"prodpin_{prod_id}_menu"),
+                    ]
+                ])
                 await update.message.reply_text(
-                    f"✅ <b>Custom Delivery PIN set to <code>{raw_text}</code> for this product!</b>\n"
-                    f"All future price, stock, seller & offer checks for this item will use PIN <code>{raw_text}</code>.",
+                    f"✅ <b>Custom PIN(s) added!</b>\n"
+                    f"📍 Active PIN(s) for this product: {pins_str}\n\n"
+                    f"Tap <b>🔍 Check Availability Now</b> to check stock across all PINs, or add more PINs.",
                     parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
                 )
             else:
                 await update.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
@@ -1193,39 +1300,90 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         except ValueError:
             return
 
+        prod_row = database.get_product_by_id(product_id, user_id=query.from_user.id)
+        if not prod_row:
+            await query.message.reply_text("❌ Product is no longer in your tracking list.", parse_mode=ParseMode.HTML)
+            return
+
+        if choice == "menu":
+            text, reply_markup = build_pincode_selector(product_id, prod_row["title"], prod_row.get("pincodes") or [])
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+            return
+
         if choice == "custom":
             context.user_data["awaiting_custom_pin"] = {
                 "product_id": product_id,
                 "user_id": query.from_user.id,
             }
             await query.message.reply_text(
-                "✏️ <b>Enter Custom Delivery PIN Code</b>\n\n"
-                "Please reply with your <b>6-digit PIN code</b> (e.g. <code>121002</code>) for this product, "
-                "or type <code>cancel</code> to keep the current PIN.",
+                "✏️ <b>Enter Custom Delivery PIN Code(s)</b>\n\n"
+                "Reply with one or more <b>6-digit PIN codes</b> separated by comma or space "
+                "(e.g. <code>110001</code> or <code>110001, 560001</code>), or type <code>cancel</code>.",
                 parse_mode=ParseMode.HTML,
-                reply_markup=ForceReply(selective=True, input_field_placeholder="Enter 6-digit PIN (e.g. 121002)"),
+                reply_markup=ForceReply(selective=True, input_field_placeholder="e.g. 110001, 560001"),
             )
+            return
+
+        if choice == "done":
+            pins = prod_row.get("pincodes") or [database.DEFAULT_PINCODE]
+            loading = await query.message.reply_text(
+                f"🔍 Checking live availability across <b>{len(pins)}</b> PIN code(s): <code>{', '.join(pins)}</code>...",
+                parse_mode=ParseMode.HTML,
+            )
+            results = await asyncio.gather(
+                *(asyncio.to_thread(product_service.fetch_product, prod_row["url"], p) for p in pins)
+            )
+            pin_results = dict(zip(pins, results))
+            summary = summarize_multi_pincode(pin_results, prod_row.get("currency", "₹"))
+            if summary["pin_status"]:
+                database.update_product_pincode_status(product_id, summary["pin_status"])
+                any_in_stock = any(summary["pin_status"].values())
+                database.update_product_stock_status(
+                    product_id,
+                    is_in_stock=any_in_stock,
+                    current_price=summary["best_price"] if any_in_stock and summary["best_price"] > 0 else None,
+                )
+
+            title_escaped = html.escape(prod_row["title"][:70])
+            report = (
+                f"{summary['banner']}\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"📦 <b>{title_escaped}...</b>\n\n"
+                f"{summary['summary_line']}\n\n"
+                f"📍 <b>PIN Code Breakdown:</b>\n"
+                f"{summary['lines_text']}\n"
+                f"━━━━━━━━━━━━━━━━━━━"
+            )
+            kb = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(f"🛒 View on {prod_row['platform']}", url=prod_row["url"]),
+                    InlineKeyboardButton("📍 Edit PINs", callback_data=f"prodpin_{product_id}_menu"),
+                ]
+            ])
+            await loading.edit_text(report, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
 
         if not re.match(r"^\d{6}$", choice):
             return
 
-        updated = database.update_product_pincode(product_id, choice, user_id=query.from_user.id)
+        current_pins = prod_row.get("pincodes") or []
+        if choice in current_pins:
+            if len(current_pins) > 1:
+                new_pins = [p for p in current_pins if p != choice]
+            else:
+                new_pins = current_pins
+        else:
+            new_pins = current_pins + [choice]
+
+        database.update_product_pincode(product_id, new_pins, user_id=query.from_user.id)
         if context.user_data.get("awaiting_custom_pin", {}).get("product_id") == product_id:
             context.user_data.pop("awaiting_custom_pin", None)
 
-        if updated:
-            confirm_pin = (
-                f"✅ <b>Delivery PIN set to <code>{choice}</code> for this product!</b>\n"
-                f"All future price, stock, seller & offer checks for this item will use PIN <code>{choice}</code>."
-            )
-        else:
-            confirm_pin = "❌ Product is no longer in your tracking list."
-
+        text, reply_markup = build_pincode_selector(product_id, prod_row["title"], new_pins)
         try:
-            await query.edit_message_text(confirm_pin, parse_mode=ParseMode.HTML)
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
         except Exception:
-            await query.message.reply_text(confirm_pin, parse_mode=ParseMode.HTML)
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
 
     elif data.startswith("offers_"):
         try:
@@ -1387,12 +1545,8 @@ async def send_alert_safely(
 
 async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    Background worker that polls active tracked products for price drops, stock changes, and offer updates.
-    Dispatches notifications when:
-    1. An item transitions from In-Stock to Out-of-Stock
-    2. An item transitions from Out-of-Stock to Back-in-Stock (Restock)
-    3. current_price <= target_price (Price Drop)
-    4. New/modified discount offers or coupons appear on the product (Offer Alert)
+    Background worker that polls active tracked products for price drops, stock changes,
+    multi-pincode availability, and offer updates.
     """
     products = database.get_all_active_products()
     if not products:
@@ -1400,225 +1554,319 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     logger.info(f"Checking prices & stock for {len(products)} active tracked product(s)...")
 
-    # Group by (platform, item_id, pincode) to eliminate redundant network calls while respecting user pincodes
-    prod_map: Dict[tuple, list] = {}
+    # Deduplicate network calls by (platform, item_id, pin) across all products & their configured PINs
+    unique_fetches: Dict[tuple, str] = {}
     for p in products:
-        pin = p.get("pincode") or database.get_user_pincode(p["user_id"])
-        key = (p.get("platform", "Unknown"), p.get("item_id") or p["url"], pin)
-        prod_map.setdefault(key, []).append((p, pin))
+        pins = p.get("pincodes") or database.parse_pincodes(p.get("pincode")) or [database.get_user_pincode(p["user_id"])]
+        for pin in pins:
+            key = (p.get("platform", "Unknown"), p.get("item_id") or p["url"], pin)
+            unique_fetches.setdefault(key, p["url"])
 
-    for (platform_key, item_key, pin_key), items_with_pin in prod_map.items():
-        fetch_url = items_with_pin[0][0]["url"]
-        item_pin = pin_key
+    fetch_cache: Dict[tuple, Optional[dict]] = {}
+    for (platform_key, item_key, pin_key), fetch_url in unique_fetches.items():
         try:
-            # Run scraper in thread pool to prevent blocking asyncio event loop
-            prod_data = await asyncio.to_thread(product_service.fetch_product, fetch_url, item_pin)
-            if not prod_data:
-                continue
-
-            curr_stock = prod_data.get("in_stock", True)
-            new_price = prod_data.get("price") or 0.0
-            curr_offers = prod_data.get("offers") or []
-            clean_curr_offers = [str(o).strip() for o in curr_offers if str(o).strip()]
-
-            for item, pin in items_with_pin:
-                product_id = item["id"]
-                target_price = item["target_price"]
-                chat_id = item["chat_id"]
-                user_id = item["user_id"]
-                currency = item["currency"]
-                title = prod_data["title"]
-                prod_url = prod_data["url"]
-                image_url = prod_data.get("image_url")
-                platform = prod_data["platform"]
-                badge = prod_data.get("platform_badge", platform)
-                prev_stock = item.get("is_in_stock", 1)
-                prev_offers = item.get("offers") or []
-                clean_prev_offers = [str(o).strip() for o in prev_offers if str(o).strip()]
-
-                title_escaped = html.escape(title[:75])
-                badge_escaped = html.escape(badge)
-                offers_block = format_offers_block(prod_data.get("offers"))
-
-                # Check if offers/promos/coupons changed
-                offers_changed = bool(clean_curr_offers and sorted(clean_curr_offers) != sorted(clean_prev_offers))
-
-                # ====================================================
-                # Case 1: In-Stock -> Out-of-Stock (OOS) Transition
-                # ====================================================
-                if prev_stock == 1 and curr_stock is False:
-                    database.update_product_stock_status(product_id, is_in_stock=False)
-                    if clean_curr_offers:
-                        database.update_product_offers(product_id, clean_curr_offers)
-                    logger.info(f"Stock Alert: #{product_id} on {platform} went OUT OF STOCK")
-
-                    oos_text = (
-                        f"⚠️🚨 <b>{badge_escaped} OUT OF STOCK ALERT!</b> 🚨⚠️\n"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"📦 <b>{title_escaped}...</b>\n\n"
-                        f"❌ This product has just gone <b>Out of Stock</b>!\n"
-                        f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"🔔 <i>We are actively monitoring restocks and will immediately notify you the moment it is Back in Stock!</i>"
-                    )
-                    keyboard = [
-                        [InlineKeyboardButton(f"🛒 View on {platform}", url=prod_url)],
-                        [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
-                    ]
-                    reply_markup = InlineKeyboardMarkup(keyboard)
-                    sent = await send_alert_safely(context, chat_id, user_id, oos_text, image_url, reply_markup)
-                    if not sent:
-                        break
-                    await asyncio.sleep(0.5)
-                    continue
-
-                # ====================================================
-                # Case 2: Out-of-Stock -> Back-in-Stock (Restock) Transition!
-                # ====================================================
-                elif prev_stock == 0 and curr_stock is True:
-                    database.update_product_stock_status(product_id, is_in_stock=True, current_price=new_price)
-                    if clean_curr_offers:
-                        database.update_product_offers(product_id, clean_curr_offers)
-                    logger.info(f"Restock Alert: #{product_id} on {platform} is BACK IN STOCK (Price: {new_price})")
-
-                    restock_only = is_restock_only(target_price)
-                    target_line = (
-                        "🎯 <b>Alert Type:</b> <code>Back-in-Stock Restock Alert</code>"
-                        if restock_only
-                        else f"🎯 <b>Your Target Price:</b> <code>{currency}{target_price:,.2f}</code>"
-                    )
-                    restock_text = (
-                        f"🟢🎉 <b>{badge_escaped} BACK IN STOCK ALERT!</b> 🎉🟢\n"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"📦 <b>{title_escaped}...</b>\n\n"
-                        f"✅ <b>Hooray! This item is now available to order!</b>\n"
-                        f"💰 <b>Live Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
-                        f"{target_line}\n"
-                        f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n"
-                        f"{offers_block}"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"⚡ Hurry! Grab it before it sells out again."
-                    )
-                    keyboard = [
-                        [InlineKeyboardButton(f"🛒 Buy Now on {platform}", url=prod_url)],
-                        [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
-                    ]
-                    reply_markup = InlineKeyboardMarkup(keyboard)
-                    sent = await send_alert_safely(context, chat_id, user_id, restock_text, image_url, reply_markup)
-                    if not sent:
-                        break
-
-                    # Mark triggered for restock-only alerts (prevents bogus price-drop alert on next cycle)
-                    # or if user's real target price is already met
-                    if restock_only or (new_price > 0 and new_price <= target_price):
-                        database.mark_product_triggered(product_id, new_price)
-
-                    await asyncio.sleep(0.5)
-                    continue
-
-                # ====================================================
-                # Case 3: Still Out-of-Stock (prev_stock == 0 and curr_stock is False)
-                # ====================================================
-                elif curr_stock is False:
-                    continue
-
-                # ====================================================
-                # Case 4: Item In Stock - Price & Offer Check
-                # ====================================================
-                if new_price <= 0:
-                    continue
-
-                database.update_product_price(product_id, new_price)
-
-                # Interactive buttons: Direct Link + One-Click Stop Tracking
-                keyboard = [
-                    [InlineKeyboardButton(f"🛒 {'Buy Now on' if (not is_restock_only(target_price) and new_price <= target_price) else 'View on'} {platform}", url=prod_url)],
-                    [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
-                ]
-                reply_markup = InlineKeyboardMarkup(keyboard)
-
-                # Accessory / Refurbished Dropdown Sanity Guard
-                initial = item.get("initial_price", new_price)
-                if initial > 1000 and new_price < initial * 0.15:
-                    accessory_words = ["case", "cover", "cable", "adapter", "protector", "strap", "guard", "skin"]
-                    if any(w in title.lower() for w in accessory_words) and not any(w in item.get("title", "").lower() for w in accessory_words):
-                        logger.warning(f"Accessory mismatch detected for item #{product_id} ({title}). Skipping drop alert.")
-                        continue
-
-                # ----------------------------------------------------
-                # Trigger 1: Price Drop Target Reached
-                # ----------------------------------------------------
-                if not is_restock_only(target_price) and new_price <= target_price:
-                    database.mark_product_triggered(product_id, new_price)
-                    if clean_curr_offers:
-                        database.update_product_offers(product_id, clean_curr_offers)
-                    logger.info(f"Price Drop Triggered: #{product_id} on {platform} at {new_price} (Target: {target_price})")
-
-                    savings = item["initial_price"] - new_price
-                    savings_pct = (savings / item["initial_price"] * 100) if item["initial_price"] > 0 else 0
-
-                    update_text = (
-                        f"🎉🚨 <b>{badge_escaped} PRICE DROP TARGET REACHED!</b> 🚨🎉\n"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"📦 <b>{title_escaped}...</b>\n\n"
-                        f"🔥 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
-                        f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
-                        f"💰 <b>You Save:</b> <code>{currency}{savings:,.2f} ({savings_pct:.1f}% OFF)</code>\n"
-                        f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n"
-                        f"{offers_block}"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"⚡ Target price reached! Click below to buy or stop tracking."
-                    )
-                    sent = await send_alert_safely(context, chat_id, user_id, update_text, image_url, reply_markup)
-                    if not sent:
-                        break
-                    # Micro-pause between messages to the same chat to respect 1 msg/sec limit
-                    await asyncio.sleep(0.5)
-
-                # ----------------------------------------------------
-                # Trigger 4: New / Modified Bank Offers & Coupons Detected
-                # ----------------------------------------------------
-                elif offers_changed:
-                    database.update_product_offers(product_id, clean_curr_offers)
-                    logger.info(f"Offer Change Triggered: #{product_id} on {platform} with {len(clean_curr_offers)} offer(s)")
-
-                    offer_lines = "\n".join(
-                        f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers
-                    )
-                    offer_kb = [
-                        [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
-                        [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
-                        [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
-                    ]
-                    offer_text = (
-                        f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"📦 <b>{title_escaped}...</b>\n\n"
-                        f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
-                        f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
-                        f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
-                        f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n\n"
-                        f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
-                        f"{offer_lines}\n"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"🔥 Check out the deal before the offer expires!"
-                    )
-                    sent = await send_alert_safely(context, chat_id, user_id, offer_text, image_url, InlineKeyboardMarkup(offer_kb))
-                    if not sent:
-                        break
-                    await asyncio.sleep(0.5)
-
-                else:
-                    if clean_prev_offers and not clean_curr_offers:
-                        database.update_product_offers(product_id, [])
-                    # Price is still above target: silently record new price in DB without notifying/spamming the user
-                    logger.debug(f"Silent check #{product_id} on {platform}: {new_price} > target {target_price}")
-
-            # Randomized human-like jitter delay between product URLs to prevent platform rate limits
+            prod_data = await asyncio.to_thread(product_service.fetch_product, fetch_url, pin_key)
+            fetch_cache[(platform_key, item_key, pin_key)] = prod_data
             await asyncio.sleep(random.uniform(1.5, 3.5))
         except Exception as e:
-            logger.error(f"Error checking price for {fetch_url}: {e}")
+            logger.error(f"Error checking price for {fetch_url} (PIN {pin_key}): {e}")
+            fetch_cache[(platform_key, item_key, pin_key)] = None
             await asyncio.sleep(random.uniform(1.0, 2.0))
+
+    for item in products:
+        product_id = item["id"]
+        target_price = item["target_price"]
+        chat_id = item["chat_id"]
+        user_id = item["user_id"]
+        currency = item["currency"]
+        platform_key = item.get("platform", "Unknown")
+        item_key = item.get("item_id") or item["url"]
+        item_pins = item.get("pincodes") or database.parse_pincodes(item.get("pincode")) or [database.get_user_pincode(user_id)]
+
+        pin_results = {pin: fetch_cache.get((platform_key, item_key, pin)) for pin in item_pins}
+
+        # ====================================================
+        # Multi-Pincode Availability Check & Notification
+        # ====================================================
+        if len(item_pins) > 1:
+            summary = summarize_multi_pincode(pin_results, currency)
+            curr_pin_status = summary["pin_status"]
+            prod_data = summary["best_data"]
+            if not curr_pin_status or not prod_data:
+                continue
+
+            title = prod_data["title"]
+            prod_url = prod_data["url"]
+            image_url = prod_data.get("image_url")
+            platform = prod_data["platform"]
+            badge = prod_data.get("platform_badge", platform)
+            title_escaped = html.escape(title[:75])
+            badge_escaped = html.escape(badge)
+            offers_block = format_offers_block(prod_data.get("offers"))
+            curr_offers = prod_data.get("offers") or []
+            clean_curr_offers = [str(o).strip() for o in curr_offers if str(o).strip()]
+            prev_offers = item.get("offers") or []
+            clean_prev_offers = [str(o).strip() for o in prev_offers if str(o).strip()]
+            offers_changed = bool(clean_curr_offers and sorted(clean_curr_offers) != sorted(clean_prev_offers))
+
+            prev_pin_status = item.get("pincode_status") or {}
+            any_in_stock = any(curr_pin_status.values())
+            new_price = summary["best_price"]
+
+            if curr_pin_status != prev_pin_status:
+                database.update_product_pincode_status(product_id, curr_pin_status)
+                database.update_product_stock_status(
+                    product_id,
+                    is_in_stock=any_in_stock,
+                    current_price=new_price if any_in_stock and new_price > 0 else None,
+                )
+                logger.info(f"Multi-PIN Availability Change: #{product_id} on {platform} -> {curr_pin_status}")
+
+                multi_text = (
+                    f"{summary['banner']}\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"🏷️ <b>{badge_escaped}</b>\n"
+                    f"📦 <b>{title_escaped}...</b>\n\n"
+                    f"{summary['summary_line']}\n\n"
+                    f"📍 <b>PIN Code Breakdown:</b>\n"
+                    f"{summary['lines_text']}\n"
+                    f"{offers_block}"
+                    f"━━━━━━━━━━━━━━━━━━━"
+                )
+                multi_kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"🛒 {'Buy Now on' if any_in_stock else 'View on'} {platform}", url=prod_url)],
+                    [
+                        InlineKeyboardButton("📍 Edit PINs", callback_data=f"prodpin_{product_id}_menu"),
+                        InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}"),
+                    ],
+                ])
+                sent = await send_alert_safely(context, chat_id, user_id, multi_text, image_url, multi_kb)
+                if not sent:
+                    continue
+                await asyncio.sleep(0.5)
+
+            if not any_in_stock or new_price <= 0:
+                continue
+
+            database.update_product_price(product_id, new_price)
+            pins_display = ", ".join(summary["in_stock_pins"])
+
+            if not is_restock_only(target_price) and new_price <= target_price:
+                database.mark_product_triggered(product_id, new_price)
+                if clean_curr_offers:
+                    database.update_product_offers(product_id, clean_curr_offers)
+                savings = item["initial_price"] - new_price
+                savings_pct = (savings / item["initial_price"] * 100) if item["initial_price"] > 0 else 0
+                update_text = (
+                    f"🎉🚨 <b>{badge_escaped} PRICE DROP TARGET REACHED!</b> 🚨🎉\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"📦 <b>{title_escaped}...</b>\n\n"
+                    f"🔥 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
+                    f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
+                    f"💰 <b>You Save:</b> <code>{currency}{savings:,.2f} ({savings_pct:.1f}% OFF)</code>\n"
+                    f"📍 <b>In Stock at PIN(s):</b> <code>{pins_display}</code>\n"
+                    f"{offers_block}"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"⚡ Target price reached! Click below to buy or stop tracking."
+                )
+                reply_markup = InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"🛒 Buy Now on {platform}", url=prod_url)],
+                    [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")],
+                ])
+                await send_alert_safely(context, chat_id, user_id, update_text, image_url, reply_markup)
+                await asyncio.sleep(0.5)
+            elif offers_changed:
+                database.update_product_offers(product_id, clean_curr_offers)
+                offer_lines = "\n".join(f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers)
+                offer_kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
+                    [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
+                    [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")],
+                ])
+                offer_text = (
+                    f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"📦 <b>{title_escaped}...</b>\n\n"
+                    f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
+                    f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
+                    f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
+                    f"📍 <b>In Stock at PIN(s):</b> <code>{pins_display}</code>\n\n"
+                    f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
+                    f"{offer_lines}\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"🔥 Check out the deal before the offer expires!"
+                )
+                await send_alert_safely(context, chat_id, user_id, offer_text, image_url, offer_kb)
+                await asyncio.sleep(0.5)
+            elif clean_prev_offers and not clean_curr_offers:
+                database.update_product_offers(product_id, [])
+            continue
+
+        # ====================================================
+        # Single-Pincode Check (Classic 4-Trigger Flow)
+        # ====================================================
+        pin = item_pins[0]
+        prod_data = pin_results.get(pin)
+        if not prod_data:
+            continue
+
+        curr_stock = prod_data.get("in_stock", True)
+        new_price = prod_data.get("price") or 0.0
+        curr_offers = prod_data.get("offers") or []
+        clean_curr_offers = [str(o).strip() for o in curr_offers if str(o).strip()]
+
+        title = prod_data["title"]
+        prod_url = prod_data["url"]
+        image_url = prod_data.get("image_url")
+        platform = prod_data["platform"]
+        badge = prod_data.get("platform_badge", platform)
+        prev_stock = item.get("is_in_stock", 1)
+        prev_offers = item.get("offers") or []
+        clean_prev_offers = [str(o).strip() for o in prev_offers if str(o).strip()]
+
+        title_escaped = html.escape(title[:75])
+        badge_escaped = html.escape(badge)
+        offers_block = format_offers_block(prod_data.get("offers"))
+        offers_changed = bool(clean_curr_offers and sorted(clean_curr_offers) != sorted(clean_prev_offers))
+
+        if prev_stock == 1 and curr_stock is False:
+            database.update_product_stock_status(product_id, is_in_stock=False)
+            database.update_product_pincode_status(product_id, {pin: False})
+            if clean_curr_offers:
+                database.update_product_offers(product_id, clean_curr_offers)
+            logger.info(f"Stock Alert: #{product_id} on {platform} went OUT OF STOCK")
+
+            oos_text = (
+                f"⚠️🚨 <b>{badge_escaped} OUT OF STOCK ALERT!</b> 🚨⚠️\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"📦 <b>{title_escaped}...</b>\n\n"
+                f"❌ This product has just gone <b>Out of Stock</b>!\n"
+                f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"🔔 <i>We are actively monitoring restocks and will immediately notify you the moment it is Back in Stock!</i>"
+            )
+            keyboard = [
+                [InlineKeyboardButton(f"🛒 View on {platform}", url=prod_url)],
+                [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            await send_alert_safely(context, chat_id, user_id, oos_text, image_url, reply_markup)
+            await asyncio.sleep(0.5)
+            continue
+
+        elif prev_stock == 0 and curr_stock is True:
+            database.update_product_stock_status(product_id, is_in_stock=True, current_price=new_price)
+            database.update_product_pincode_status(product_id, {pin: True})
+            if clean_curr_offers:
+                database.update_product_offers(product_id, clean_curr_offers)
+            logger.info(f"Restock Alert: #{product_id} on {platform} is BACK IN STOCK (Price: {new_price})")
+
+            restock_only = is_restock_only(target_price)
+            target_line = (
+                "🎯 <b>Alert Type:</b> <code>Back-in-Stock Restock Alert</code>"
+                if restock_only
+                else f"🎯 <b>Your Target Price:</b> <code>{currency}{target_price:,.2f}</code>"
+            )
+            restock_text = (
+                f"🟢🎉 <b>{badge_escaped} BACK IN STOCK ALERT!</b> 🎉🟢\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"📦 <b>{title_escaped}...</b>\n\n"
+                f"✅ <b>Hooray! This item is now available to order!</b>\n"
+                f"💰 <b>Live Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
+                f"{target_line}\n"
+                f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n"
+                f"{offers_block}"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"⚡ Hurry! Grab it before it sells out again."
+            )
+            keyboard = [
+                [InlineKeyboardButton(f"🛒 Buy Now on {platform}", url=prod_url)],
+                [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            sent = await send_alert_safely(context, chat_id, user_id, restock_text, image_url, reply_markup)
+            if sent and (restock_only or (new_price > 0 and new_price <= target_price)):
+                database.mark_product_triggered(product_id, new_price)
+            await asyncio.sleep(0.5)
+            continue
+
+        elif curr_stock is False:
+            continue
+
+        if new_price <= 0:
+            continue
+
+        database.update_product_price(product_id, new_price)
+
+        keyboard = [
+            [InlineKeyboardButton(f"🛒 {'Buy Now on' if (not is_restock_only(target_price) and new_price <= target_price) else 'View on'} {platform}", url=prod_url)],
+            [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        initial = item.get("initial_price", new_price)
+        if initial > 1000 and new_price < initial * 0.15:
+            accessory_words = ["case", "cover", "cable", "adapter", "protector", "strap", "guard", "skin"]
+            if any(w in title.lower() for w in accessory_words) and not any(w in item.get("title", "").lower() for w in accessory_words):
+                logger.warning(f"Accessory mismatch detected for item #{product_id} ({title}). Skipping drop alert.")
+                continue
+
+        if not is_restock_only(target_price) and new_price <= target_price:
+            database.mark_product_triggered(product_id, new_price)
+            if clean_curr_offers:
+                database.update_product_offers(product_id, clean_curr_offers)
+            logger.info(f"Price Drop Triggered: #{product_id} on {platform} at {new_price} (Target: {target_price})")
+
+            savings = item["initial_price"] - new_price
+            savings_pct = (savings / item["initial_price"] * 100) if item["initial_price"] > 0 else 0
+
+            update_text = (
+                f"🎉🚨 <b>{badge_escaped} PRICE DROP TARGET REACHED!</b> 🚨🎉\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"📦 <b>{title_escaped}...</b>\n\n"
+                f"🔥 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
+                f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
+                f"💰 <b>You Save:</b> <code>{currency}{savings:,.2f} ({savings_pct:.1f}% OFF)</code>\n"
+                f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n"
+                f"{offers_block}"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"⚡ Target price reached! Click below to buy or stop tracking."
+            )
+            await send_alert_safely(context, chat_id, user_id, update_text, image_url, reply_markup)
+            await asyncio.sleep(0.5)
+
+        elif offers_changed:
+            database.update_product_offers(product_id, clean_curr_offers)
+            logger.info(f"Offer Change Triggered: #{product_id} on {platform} with {len(clean_curr_offers)} offer(s)")
+
+            offer_lines = "\n".join(
+                f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers
+            )
+            offer_kb = [
+                [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
+                [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
+                [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
+            ]
+            offer_text = (
+                f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"📦 <b>{title_escaped}...</b>\n\n"
+                f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
+                f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
+                f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
+                f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n\n"
+                f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
+                f"{offer_lines}\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"🔥 Check out the deal before the offer expires!"
+            )
+            await send_alert_safely(context, chat_id, user_id, offer_text, image_url, InlineKeyboardMarkup(offer_kb))
+            await asyncio.sleep(0.5)
+
+        else:
+            if clean_prev_offers and not clean_curr_offers:
+                database.update_product_offers(product_id, [])
+            logger.debug(f"Silent check #{product_id} on {platform}: {new_price} > target {target_price}")
 
 
 # ---------------------------------------------------------

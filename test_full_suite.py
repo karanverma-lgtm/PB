@@ -329,11 +329,30 @@ def run_tests():
 
     # Test Per-Product Pincode Update & Follow-up Preset Constants
     assert bot.DEFAULT_PRODUCT_PINCODES == ("121002", "125103", "127021"), f"Unexpected default product pincodes: {bot.DEFAULT_PRODUCT_PINCODES}"
-    pin_updated = database.update_product_pincode(test_prod_id, "121002", user_id=test_user_id)
-    assert pin_updated is True, "Failed to update per-product pincode"
+    pin_updated = database.update_product_pincode(test_prod_id, ["121002", "125103", "127021"], user_id=test_user_id)
+    assert pin_updated is True, "Failed to update multi-pincode list"
+    database.update_product_pincode_status(test_prod_id, {"121002": True, "125103": False, "127021": True})
     updated_items = {item["id"]: item for item in database.get_user_products(test_user_id)}
-    assert updated_items[test_prod_id]["pincode"] == "121002", f"Expected pincode 121002, got {updated_items[test_prod_id].get('pincode')}"
-    print("  ✅ Per-product pincode update & preset PINs (121002, 125103, 127021 + Custom) verified.")
+    assert updated_items[test_prod_id]["pincodes"] == ["121002", "125103", "127021"], f"Unexpected pincodes: {updated_items[test_prod_id].get('pincodes')}"
+    assert updated_items[test_prod_id]["pincode_status"] == {"121002": True, "125103": False, "127021": True}
+
+    # Test summarize_multi_pincode tiers: all, some, none
+    s_all = bot.summarize_multi_pincode({
+        "121002": {"in_stock": True, "price": 59900.0, "currency": "₹"},
+        "125103": {"in_stock": True, "price": 59900.0, "currency": "₹"},
+    })
+    assert s_all["tier"] == "all" and "AVAILABLE ON ALL PIN CODES" in s_all["banner"]
+    s_some = bot.summarize_multi_pincode({
+        "121002": {"in_stock": True, "price": 59900.0, "currency": "₹"},
+        "125103": {"in_stock": False, "price": 0.0, "currency": "₹"},
+    })
+    assert s_some["tier"] == "some" and "AVAILABLE ON SOME PIN CODES" in s_some["banner"]
+    s_none = bot.summarize_multi_pincode({
+        "121002": {"in_stock": False, "price": 0.0, "currency": "₹"},
+        "125103": {"in_stock": False, "price": 0.0, "currency": "₹"},
+    })
+    assert s_none["tier"] == "none" and "OUT OF STOCK ON ALL PIN CODES" in s_none["banner"]
+    print("  ✅ Multi-pincode storage, status tracking, and ALL/SOME/NONE availability summaries verified.")
 
     # Cleanup test user entries
     database.clear_user_products(test_user_id)

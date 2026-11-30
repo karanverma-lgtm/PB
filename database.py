@@ -61,6 +61,7 @@ def init_db() -> None:
                 pincode TEXT DEFAULT '110001',
                 is_in_stock INTEGER DEFAULT 1,
                 offers TEXT DEFAULT '[]',
+                pincode_status TEXT DEFAULT '{}',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 last_checked_at TIMESTAMP NULL,
                 is_active INTEGER DEFAULT 1,
@@ -130,6 +131,12 @@ def init_db() -> None:
         if "offers" not in columns:
             try:
                 cursor.execute("ALTER TABLE tracked_products ADD COLUMN offers TEXT DEFAULT '[]'")
+            except Exception:
+                pass
+
+        if "pincode_status" not in columns:
+            try:
+                cursor.execute("ALTER TABLE tracked_products ADD COLUMN pincode_status TEXT DEFAULT '{}'")
             except Exception:
                 pass
 
@@ -345,6 +352,84 @@ def add_tracked_product(
         return cursor.lastrowid
 
 
+def parse_pincodes(raw: Any) -> List[str]:
+    """Parse single or comma/space-separated 6-digit pincodes into a deduplicated ordered list."""
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple)):
+        tokens = [str(x).strip() for x in raw]
+    else:
+        tokens = [t.strip() for t in str(raw).replace(";", ",").replace(" ", ",").split(",")]
+    seen = set()
+    result: List[str] = []
+    for tok in tokens:
+        if tok.isdigit() and len(tok) == 6 and tok not in seen:
+            seen.add(tok)
+            result.append(tok)
+    return result
+
+
+def format_pincodes(pins: Any) -> str:
+    """Normalize a list or string of pincodes into comma-separated storage format."""
+    parsed = parse_pincodes(pins)
+    return ",".join(parsed) if parsed else DEFAULT_PINCODE
+
+
+def _decode_product_row(row: sqlite3.Row) -> Dict[str, Any]:
+    """Decode JSON fields (offers, pincode_status) and parsed pincodes list on a product row."""
+    r = dict(row)
+    try:
+        parsed_offers = json.loads(r.get("offers") or "[]")
+        r["offers"] = parsed_offers if isinstance(parsed_offers, list) else []
+    except Exception:
+        r["offers"] = []
+    try:
+        parsed_status = json.loads(r.get("pincode_status") or "{}")
+        r["pincode_status"] = parsed_status if isinstance(parsed_status, dict) else {}
+    except Exception:
+        r["pincode_status"] = {}
+    r["pincodes"] = parse_pincodes(r.get("pincode")) or [DEFAULT_PINCODE]
+    return r
+
+
+def get_product_by_id(product_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """Retrieve a single active tracked product by ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        if user_id is not None:
+            cursor.execute(
+                """
+                SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
+                       target_price, initial_price, current_price, lowest_price, currency, pincode,
+                       COALESCE(is_in_stock, 1) AS is_in_stock,
+                       COALESCE(offers, '[]') AS offers,
+                       COALESCE(pincode_status, '{}') AS pincode_status,
+                       created_at
+                FROM tracked_products
+                WHERE id = ? AND user_id = ? AND is_active = 1
+                LIMIT 1
+                """,
+                (product_id, user_id),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
+                       target_price, initial_price, current_price, lowest_price, currency, pincode,
+                       COALESCE(is_in_stock, 1) AS is_in_stock,
+                       COALESCE(offers, '[]') AS offers,
+                       COALESCE(pincode_status, '{}') AS pincode_status,
+                       created_at
+                FROM tracked_products
+                WHERE id = ? AND is_active = 1
+                LIMIT 1
+                """,
+                (product_id,),
+            )
+        row = cursor.fetchone()
+        return _decode_product_row(row) if row else None
+
+
 def get_user_products(user_id: int) -> List[Dict[str, Any]]:
     """Retrieve all active tracked products for a specific user."""
     with get_db_connection() as conn:
@@ -355,6 +440,7 @@ def get_user_products(user_id: int) -> List[Dict[str, Any]]:
                    target_price, initial_price, current_price, lowest_price, currency, pincode,
                    COALESCE(is_in_stock, 1) AS is_in_stock,
                    COALESCE(offers, '[]') AS offers,
+                   COALESCE(pincode_status, '{}') AS pincode_status,
                    created_at
             FROM tracked_products
             WHERE user_id = ? AND is_active = 1
@@ -362,14 +448,7 @@ def get_user_products(user_id: int) -> List[Dict[str, Any]]:
             """,
             (user_id,),
         )
-        rows = [dict(row) for row in cursor.fetchall()]
-        for r in rows:
-            try:
-                parsed = json.loads(r.get("offers") or "[]")
-                r["offers"] = parsed if isinstance(parsed, list) else []
-            except Exception:
-                r["offers"] = []
-        return rows
+        return [_decode_product_row(row) for row in cursor.fetchall()]
 
 
 def get_all_active_products() -> List[Dict[str, Any]]:
@@ -381,19 +460,13 @@ def get_all_active_products() -> List[Dict[str, Any]]:
             SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
                    target_price, initial_price, current_price, lowest_price, currency, pincode,
                    COALESCE(is_in_stock, 1) AS is_in_stock,
-                   COALESCE(offers, '[]') AS offers
+                   COALESCE(offers, '[]') AS offers,
+                   COALESCE(pincode_status, '{}') AS pincode_status
             FROM tracked_products
             WHERE is_active = 1
             """
         )
-        rows = [dict(row) for row in cursor.fetchall()]
-        for r in rows:
-            try:
-                parsed = json.loads(r.get("offers") or "[]")
-                r["offers"] = parsed if isinstance(parsed, list) else []
-            except Exception:
-                r["offers"] = []
-        return rows
+        return [_decode_product_row(row) for row in cursor.fetchall()]
 
 
 def update_product_offers(product_id: int, offers: Any) -> None:
@@ -464,9 +537,9 @@ def update_product_price(product_id: int, new_price: float) -> None:
         conn.commit()
 
 
-def update_product_pincode(product_id: int, pincode: str, user_id: Optional[int] = None) -> bool:
-    """Update delivery pincode for a specific active tracked product."""
-    pin = str(pincode).strip()
+def update_product_pincode(product_id: int, pincode: Any, user_id: Optional[int] = None) -> bool:
+    """Update delivery pincode(s) for a specific active tracked product."""
+    pin = format_pincodes(pincode)
     with get_db_connection() as conn:
         cursor = conn.cursor()
         if user_id is not None:
@@ -489,6 +562,23 @@ def update_product_pincode(product_id: int, pincode: str, user_id: Optional[int]
             )
         conn.commit()
         return cursor.rowcount > 0
+
+
+def update_product_pincode_status(product_id: int, pincode_status: Dict[str, bool]) -> None:
+    """Persist per-pincode stock availability map for a tracked product."""
+    status_json = json.dumps(pincode_status or {}, ensure_ascii=False)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE tracked_products
+            SET pincode_status = ?,
+                last_checked_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (status_json, product_id),
+        )
+        conn.commit()
 
 
 def mark_product_triggered(product_id: int, drop_price: float) -> None:
