@@ -529,7 +529,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         <div>
           <label class="block text-xs text-slate-400 mb-1">Default Free Plan Product Quota</label>
-          <input id="setting-free-limit" type="number" min="1" class="w-32 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white" />
+          <div class="flex items-center gap-3">
+            <input id="setting-free-limit" type="number" min="0" class="w-32 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white" />
+            <span class="text-[11px] text-slate-400">0 = Unlimited for Free users</span>
+          </div>
         </div>
 
         <div class="flex items-center justify-between pt-2">
@@ -757,7 +760,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const displayName = u.first_name || u.username ? `${esc(u.first_name||'')} ${u.username ? '(@'+esc(u.username)+')' : ''}` : `User #${u.user_id}`;
         const planBadge = u.plan === 'vip'
           ? '<span class="px-2 py-0.5 rounded-full text-[11px] bg-purple-500/20 text-purple-300 border border-purple-500/40 font-bold">VIP UNLIMITED</span>'
-          : `<span class="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-300">FREE (${u.active_products}/${u.max_products})</span>`;
+          : (u.max_products === 0
+              ? `<span class="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-300">FREE (Unlimited)</span>`
+              : `<span class="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-300">FREE (${u.active_products}/${u.max_products})</span>`);
         const adminCtrls = IS_ADMIN ? `
           <button onclick="editUserPlan(${u.user_id}, '${esc(u.plan)}', ${u.max_products}, '${esc(u.tags||'')}')" class="px-2.5 py-1 rounded bg-purple-600/25 hover:bg-purple-600/45 text-purple-200 text-xs mr-1">Plan / Tag</button>
           <button onclick="prefillTelegramUser(${u.user_id})" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs mr-1">Message</button>
@@ -879,14 +884,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const fl = document.getElementById('setting-free-limit');
         if (iv) iv.value = s.check_interval || 900;
         if (ps) ps.checked = paused;
-        if (fl) fl.value = s.free_plan_limit || 5;
+        if (fl) fl.value = (s.free_plan_limit !== undefined && s.free_plan_limit !== null) ? s.free_plan_limit : 0;
       }
     }
 
     async function saveRuntimeSettings() {
       const check_interval = Number(document.getElementById('setting-interval').value || 900);
       const polling_paused = document.getElementById('setting-paused').checked ? '1' : '0';
-      const free_plan_limit = Number(document.getElementById('setting-free-limit').value || 5);
+      const flRaw = document.getElementById('setting-free-limit').value;
+      const free_plan_limit = flRaw === '' ? 0 : Math.max(0, Number(flRaw));
       const res = await fetch('/api/settings', {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({ check_interval, polling_paused, free_plan_limit })
@@ -1074,13 +1080,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     async function editUserPlan(uid, curPlan, curMax, curTags) {
       const plan = prompt(`Plan for user ${uid} ("free" or "vip"):`, curPlan);
       if (plan === null) return;
-      const maxStr = prompt('Max active tracked products (e.g. 5 for Free, 9999 for VIP):', curPlan !== plan && plan.toLowerCase()==='vip' ? 9999 : curMax);
+      const defaultMax = curPlan !== plan && plan.toLowerCase()==='vip' ? 9999 : (plan.toLowerCase()==='free' && curPlan.toLowerCase()==='vip' ? 0 : curMax);
+      const maxStr = prompt('Max active tracked products (0 = inherit global limit, e.g. 5 or 9999 for VIP):', defaultMax);
       if (maxStr === null) return;
       const tags = prompt('CRM Tags / Notes (e.g. "Daisha, VIP Buyer"):', curTags);
       if (tags === null) return;
+      const maxVal = maxStr.trim() === '' ? 0 : Math.max(0, Number(maxStr));
       const res = await fetch(`/api/users/${uid}/plan`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ plan, max_products: Number(maxStr || 5), tags })
+        body: JSON.stringify({ plan, max_products: maxVal, tags })
       });
       if (res.ok) loadUsers(); else alert('Failed to update user plan');
     }
@@ -1415,7 +1423,7 @@ def api_settings():
             database.set_setting("polling_paused", paused)
         if "free_plan_limit" in payload:
             try:
-                fl = max(1, int(payload["free_plan_limit"]))
+                fl = max(0, int(payload["free_plan_limit"]))
                 database.set_setting("free_plan_limit", str(fl))
             except (TypeError, ValueError):
                 return jsonify({"error": "Invalid free_plan_limit"}), 400

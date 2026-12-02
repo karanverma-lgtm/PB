@@ -79,7 +79,7 @@ def init_db() -> None:
                 username TEXT DEFAULT '',
                 first_name TEXT DEFAULT '',
                 plan TEXT DEFAULT 'free',
-                max_products INTEGER DEFAULT 5,
+                max_products INTEGER DEFAULT 0,
                 tags TEXT DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -215,7 +215,7 @@ def init_db() -> None:
             ("username", "TEXT DEFAULT ''"),
             ("first_name", "TEXT DEFAULT ''"),
             ("plan", "TEXT DEFAULT 'free'"),
-            ("max_products", "INTEGER DEFAULT 5"),
+            ("max_products", "INTEGER DEFAULT 0"),
             ("tags", "TEXT DEFAULT ''"),
         ):
             if col_name not in us_columns:
@@ -265,11 +265,51 @@ def init_db() -> None:
         for k, v in (
             ("check_interval", default_interval),
             ("polling_paused", "0"),
-            ("free_plan_limit", "5"),
+            ("free_plan_limit", "0"),
         ):
             cursor.execute(
                 "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
                 (k, v),
+            )
+
+        # One-time migration for quota_v2: auto-upgrade existing >5-item users to VIP & switch default free limit to Unlimited (0)
+        cursor.execute("SELECT value FROM app_settings WHERE key = 'quota_v2_migrated' LIMIT 1")
+        migrated_row = cursor.fetchone()
+        if not migrated_row or str(migrated_row["value"]) != "1":
+            cursor.execute(
+                """
+                SELECT user_id
+                FROM tracked_products
+                WHERE is_active = 1
+                GROUP BY user_id
+                HAVING COUNT(*) > 5
+                """
+            )
+            heavy_users = [int(r["user_id"]) for r in cursor.fetchall()]
+            for uid in heavy_users:
+                cursor.execute(
+                    """
+                    INSERT INTO user_settings (user_id, pincode, plan, max_products, updated_at)
+                    VALUES (?, ?, 'vip', 9999, CURRENT_TIMESTAMP)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        plan = 'vip',
+                        max_products = CASE WHEN COALESCE(user_settings.max_products, 0) < 9999 THEN 9999 ELSE user_settings.max_products END,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (uid, DEFAULT_PINCODE),
+                )
+            cursor.execute(
+                "UPDATE user_settings SET max_products = 0 WHERE COALESCE(plan, 'free') = 'free' AND max_products = 5"
+            )
+            cursor.execute(
+                "UPDATE app_settings SET value = '0', updated_at = CURRENT_TIMESTAMP WHERE key = 'free_plan_limit' AND value = '5'"
+            )
+            cursor.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES ('quota_v2_migrated', '1', CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP
+                """
             )
 
         # Prune stale pending button sessions older than 7 days
@@ -921,7 +961,7 @@ def get_all_users_summary() -> List[Dict[str, Any]]:
                 COALESCE(us.username, '') AS username,
                 COALESCE(us.first_name, '') AS first_name,
                 COALESCE(us.plan, 'free') AS plan,
-                COALESCE(us.max_products, 5) AS max_products,
+                COALESCE(us.max_products, 0) AS max_products,
                 COALESCE(us.tags, '') AS tags,
                 COUNT(tp.id) AS total_products,
                 SUM(CASE WHEN tp.is_active = 1 THEN 1 ELSE 0 END) AS active_products,
@@ -944,7 +984,7 @@ def get_all_users_summary() -> List[Dict[str, Any]]:
             d["total_products"] = int(d.get("total_products") or 0)
             d["active_products"] = int(d.get("active_products") or 0)
             d["triggered_alerts"] = int(d.get("triggered_alerts") or 0)
-            d["max_products"] = int(d.get("max_products") or 5)
+            d["max_products"] = int(d.get("max_products") or 0)
             rows.append(d)
         return rows
 
@@ -1255,7 +1295,7 @@ def get_all_settings() -> Dict[str, str]:
     defaults = {
         "check_interval": str(os.getenv("CHECK_INTERVAL", "900")),
         "polling_paused": "0",
-        "free_plan_limit": "5",
+        "free_plan_limit": "0",
     }
     try:
         with get_db_connection() as conn:
@@ -1299,16 +1339,12 @@ def update_user_plan(
     max_products: Optional[int] = None,
     tags: Optional[str] = None,
 ) -> bool:
-    """Update a user's SaaS tier (free/vip), product quota limit, and optional CRM tags."""
+    """Update a user's SaaS tier (free/vip), product quota limit (0 = inherit global), and optional CRM tags."""
     norm_plan = "vip" if str(plan).strip().lower() in ("vip", "pro", "paid", "unlimited") else "free"
     if max_products is None:
-        try:
-            default_free = int(get_setting("free_plan_limit", "5") or 5)
-        except Exception:
-            default_free = 5
-        limit_val = 9999 if norm_plan == "vip" else default_free
+        limit_val = 9999 if norm_plan == "vip" else 0
     else:
-        limit_val = max(1, int(max_products))
+        limit_val = max(0, int(max_products))
 
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -1331,8 +1367,14 @@ def update_user_plan(
 def can_user_track_more(user_id: int, item_id: Optional[str] = None, platform: Optional[str] = None) -> tuple:
     """Check whether a user can track an additional product.
     Returns (allowed: bool, active_count: int, max_allowed: int, plan: str).
+    `max_products == 0` inherits global `free_plan_limit`; `effective_limit <= 0` means Unlimited.
     Updating an existing active item for the same (platform, item_id) is always allowed.
     """
+    try:
+        global_limit = max(0, int(get_setting("free_plan_limit", "0") or 0))
+    except (TypeError, ValueError):
+        global_limit = 0
+
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -1341,32 +1383,29 @@ def can_user_track_more(user_id: int, item_id: Optional[str] = None, platform: O
         )
         active_count = int((cursor.fetchone() or {"cnt": 0})["cnt"])
 
+        cursor.execute(
+            "SELECT COALESCE(plan, 'free') AS plan, COALESCE(max_products, 0) AS max_products FROM user_settings WHERE user_id = ?",
+            (int(user_id),),
+        )
+        row = cursor.fetchone()
+        plan = str(row["plan"]) if row else "free"
+        row_limit = int(row["max_products"]) if row else 0
+        effective_limit = row_limit if row_limit > 0 else global_limit
+
+        if plan == "vip":
+            return (True, active_count, max(row_limit, 9999), plan)
+
         if item_id and platform:
             cursor.execute(
                 "SELECT id FROM tracked_products WHERE user_id = ? AND platform = ? AND asin = ? AND is_active = 1 LIMIT 1",
                 (int(user_id), platform, item_id),
             )
             if cursor.fetchone():
-                cursor.execute(
-                    "SELECT COALESCE(plan, 'free') AS plan, COALESCE(max_products, 5) AS max_products FROM user_settings WHERE user_id = ?",
-                    (int(user_id),),
-                )
-                row = cursor.fetchone()
-                plan = str(row["plan"]) if row else "free"
-                max_p = int(row["max_products"]) if row else 5
-                return (True, active_count, max_p, plan)
+                return (True, active_count, effective_limit, plan)
 
-        cursor.execute(
-            "SELECT COALESCE(plan, 'free') AS plan, COALESCE(max_products, 5) AS max_products FROM user_settings WHERE user_id = ?",
-            (int(user_id),),
-        )
-        row = cursor.fetchone()
-        plan = str(row["plan"]) if row else "free"
-        max_allowed = int(row["max_products"]) if row else int(get_setting("free_plan_limit", "5") or 5)
-        if plan == "vip":
-            max_allowed = max(max_allowed, 9999)
-            return (True, active_count, max_allowed, plan)
-        return (active_count < max_allowed, active_count, max_allowed, plan)
+        if effective_limit <= 0:
+            return (True, active_count, 0, plan)
+        return (active_count < effective_limit, active_count, effective_limit, plan)
 
 
 def get_all_active_chat_ids() -> List[int]:
