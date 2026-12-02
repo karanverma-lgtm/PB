@@ -996,6 +996,13 @@ def resolve_flipkart_url(target: str) -> tuple:
         except Exception as e:
             logger.debug(f"Flipkart redirect resolve failed: {e}")
 
+    # Unwrap malformed nested Flipkart URLs in Location headers (e.g. dl.flipkart.com/dlhttp://m.flipkart.com/...)
+    scheme_match = re.match(r"^https?://", clean, re.IGNORECASE)
+    tail_idx = scheme_match.end() if scheme_match else 0
+    m_nested = re.search(r"https?:/+(?:www\.|m\.|dl\.)?flipkart\.com(/.*)", clean[tail_idx:], re.IGNORECASE)
+    if m_nested:
+        clean = "https://www.flipkart.com" + m_nested.group(1)
+
     # Extract displayPrice from ctx if present in query parameters
     try:
         parsed = urllib.parse.urlparse(clean)
@@ -1008,18 +1015,23 @@ def resolve_flipkart_url(target: str) -> tuple:
     except Exception:
         pass
 
-    # Convert mobile app dl links to standard desktop domain
-    clean = clean.replace("dl.flipkart.com/dl/", "www.flipkart.com/").replace("dl.flipkart.com/", "www.flipkart.com/")
+    # Convert mobile/app dl links to standard desktop domain
+    clean = (
+        clean.replace("dl.flipkart.com/dl/", "www.flipkart.com/")
+        .replace("dl.flipkart.com/", "www.flipkart.com/")
+        .replace("m.flipkart.com/", "www.flipkart.com/")
+    )
 
     # Strip noisy app/hyperlocal query params that degrade desktop rendering, but preserve pid
     try:
         parsed = urllib.parse.urlparse(clean)
+        path = re.sub(r"^/dl(?=/|$)", "", parsed.path or "", flags=re.IGNORECASE) or "/"
         qs = urllib.parse.parse_qs(parsed.query)
         pid = qs.get("pid", [None])[0]
         if pid:
-            clean = f"https://www.flipkart.com{parsed.path}?pid={pid}"
+            clean = f"https://www.flipkart.com{path}?pid={pid}"
         else:
-            clean = f"https://www.flipkart.com{parsed.path}"
+            clean = f"https://www.flipkart.com{path}"
     except Exception:
         pass
 
