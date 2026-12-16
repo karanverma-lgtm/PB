@@ -266,7 +266,7 @@ def detect_platform(url_or_text: str) -> str:
         return "Meesho"
     if "savana.com" in text or "sharein.savana.com" in text:
         return "Savana"
-    if "swiggy.com" in text:
+    if "swiggy.com" in text or "instamart.in" in text:
         return "Swiggy"
     if "blinkit.com" in text:
         return "Blinkit"

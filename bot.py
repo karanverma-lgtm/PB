@@ -621,7 +621,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• 🔴 <b>Reliance Digital</b> (<code>reliancedigital.in</code>)\n"
         "• ⚪ <b>Croma</b> (<code>croma.com</code>)\n"
         "• 🌌 <b>Samsung India</b> (<code>samsung.com/in</code>)\n"
-        "• 🟠 <b>Swiggy Instamart</b> (<code>swiggy.com</code>)\n"
+        "• 🟠 <b>Swiggy Instamart</b> (<code>swiggy.com</code>, <code>instamart.in</code>)\n"
         "• 🟡 <b>Blinkit</b> (<code>blinkit.com</code>)\n"
         "• 🟣 <b>Zepto</b> (<code>zeptonow.com</code>, <code>zepto.com</code>)\n\n"
         f"📍 <b>Active Delivery PIN:</b> <code>{user_pin}</code> (Change with <code>/pincode &lt;PIN&gt;</code>)\n\n"
