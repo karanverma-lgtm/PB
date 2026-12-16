@@ -426,6 +426,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div id="webshare-widget" class="text-sm text-slate-400">Loading Webshare stats...</div>
       </div>
 
+      <!-- Apify Monthly Budget Widget -->
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+        <div class="flex items-center justify-between mb-4">
+          <div>
+            <h3 class="text-base font-bold text-white">Apify Monthly Credits (Blinkit & Zepto)</h3>
+            <p class="text-xs text-slate-400">Tracks billing period spend against your safety cap (cached 60m)</p>
+          </div>
+          <button onclick="loadApify(true)" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700">Refresh Apify Spend</button>
+        </div>
+        <div id="apify-widget" class="text-sm text-slate-400">Loading Apify usage...</div>
+      </div>
+
       <!-- Scraper Platform Health -->
       <div class="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
         <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
@@ -531,10 +543,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
 
         <div>
-          <label class="block text-xs text-slate-400 mb-1">Default Free Plan Product Quota</label>
-          <div class="flex items-center gap-3">
-            <input id="setting-free-limit" type="number" min="0" class="w-32 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white" />
-            <span class="text-[11px] text-slate-400">0 = Unlimited for Free users</span>
+          <label class="block text-xs text-slate-400 mb-1">Blinkit & Zepto Polling Interval (Cost Saver)</label>
+          <div class="flex gap-2">
+            <select id="setting-apify-preset" onchange="document.getElementById('setting-apify-interval').value=this.value" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white">
+              <option value="14400">Every 4 hours (14400s)</option>
+              <option value="21600">Every 6 hours (21600s)</option>
+              <option value="28800">Every 8 hours (28800s)</option>
+              <option value="43200">Every 12 hours (43200s)</option>
+            </select>
+            <input id="setting-apify-interval" type="number" min="900" class="w-32 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white" />
+          </div>
+          <p class="text-[11px] text-slate-500 mt-1">Min 900s. Amazon/Flipkart/Swiggy continue using the main interval.</p>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-400 mb-1">Apify Monthly Budget Cap ($ USD)</label>
+            <input id="setting-apify-budget" type="number" min="0.50" step="0.25" class="w-36 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white" />
+            <p class="text-[11px] text-slate-500 mt-1">Pauses Blinkit/Zepto polling once reached.</p>
+          </div>
+          <div>
+            <label class="block text-xs text-slate-400 mb-1">Default Free Plan Product Quota</label>
+            <div class="flex items-center gap-3">
+              <input id="setting-free-limit" type="number" min="0" class="w-32 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white" />
+              <span class="text-[11px] text-slate-400">0 = Unlimited</span>
+            </div>
           </div>
         </div>
 
@@ -647,7 +680,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       if (tab === 'users') loadUsers();
       if (tab === 'alerts') loadAlerts();
-      if (tab === 'health') { loadWebshare(false); loadHealth(); }
+      if (tab === 'health') { loadWebshare(false); loadApify(false); loadHealth(); }
       if (tab === 'ops' && IS_ADMIN) loadRuntimeSettings();
     }
 
@@ -885,10 +918,49 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const iv = document.getElementById('setting-interval');
         const ps = document.getElementById('setting-paused');
         const fl = document.getElementById('setting-free-limit');
+        const aiv = document.getElementById('setting-apify-interval');
+        const abg = document.getElementById('setting-apify-budget');
         if (iv) iv.value = s.check_interval || 900;
         if (ps) ps.checked = paused;
         if (fl) fl.value = (s.free_plan_limit !== undefined && s.free_plan_limit !== null) ? s.free_plan_limit : 0;
+        if (aiv) aiv.value = s.apify_check_interval || 21600;
+        if (abg) abg.value = s.apify_monthly_budget || '4.50';
       }
+    }
+
+    async function loadApify(refresh=false) {
+      const el = document.getElementById('apify-widget');
+      if (!el) return;
+      el.innerHTML = '<span class="text-slate-400">Fetching Apify monthly usage...</span>';
+      const res = await fetch(`/api/apify${refresh ? '?refresh=1' : ''}`);
+      if (!res.ok) return;
+      const a = await res.json();
+      if (!a.configured || !a.ok) {
+        el.innerHTML = `<div class="p-3 rounded-lg bg-slate-950 border border-slate-800 text-amber-300 text-xs">${esc(a.error || 'Apify usage unavailable')}</div>`;
+        return;
+      }
+      const pct = Math.min(100, Math.round((a.used_usd / Math.max(0.01, a.budget_usd)) * 100));
+      const statusBadge = a.within_budget
+        ? '<span class="text-emerald-400 font-semibold">Within Budget</span>'
+        : '<span class="text-rose-400 font-semibold">Budget Cap Reached (Paused)</span>';
+      el.innerHTML = `
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
+            <div class="text-xs text-slate-400">Month Spend</div>
+            <div class="text-lg font-bold text-white">$${Number(a.used_usd).toFixed(4)} <span class="text-xs text-slate-400">/ $${Number(a.budget_usd).toFixed(2)}</span></div>
+          </div>
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
+            <div class="text-xs text-slate-400">Remaining Safe Cap</div>
+            <div class="text-lg font-bold text-cyan-400">$${Number(a.remaining_usd).toFixed(2)}</div>
+          </div>
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 col-span-2">
+            <div class="text-xs text-slate-400">Guard Status</div>
+            <div class="text-sm mt-1">${statusBadge}</div>
+          </div>
+        </div>
+        <div class="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden">
+          <div class="h-full ${a.within_budget ? 'bg-gradient-to-r from-emerald-500 to-cyan-400' : 'bg-rose-500'}" style="width:${pct}%"></div>
+        </div>`;
     }
 
     async function saveRuntimeSettings() {
@@ -896,9 +968,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const polling_paused = document.getElementById('setting-paused').checked ? '1' : '0';
       const flRaw = document.getElementById('setting-free-limit').value;
       const free_plan_limit = flRaw === '' ? 0 : Math.max(0, Number(flRaw));
+      const apify_check_interval = Math.max(900, Number(document.getElementById('setting-apify-interval').value || 21600));
+      const apify_monthly_budget = Math.max(0.5, Number(document.getElementById('setting-apify-budget').value || 4.50));
       const res = await fetch('/api/settings', {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ check_interval, polling_paused, free_plan_limit })
+        body: JSON.stringify({ check_interval, polling_paused, free_plan_limit, apify_check_interval, apify_monthly_budget })
       });
       const st = document.getElementById('settings-save-status');
       if (res.ok) {
@@ -1408,6 +1482,13 @@ def api_webshare():
     return jsonify(product_service.get_webshare_usage_stats(force_refresh=force))
 
 
+@app.route("/api/apify")
+@login_required
+def api_apify():
+    force = request.args.get("refresh") in ("1", "true", "yes")
+    return jsonify(product_service.get_apify_usage_stats(force_refresh=force))
+
+
 @app.route("/api/settings", methods=["GET", "POST"])
 @login_required
 def api_settings():
@@ -1430,6 +1511,18 @@ def api_settings():
                 database.set_setting("free_plan_limit", str(fl))
             except (TypeError, ValueError):
                 return jsonify({"error": "Invalid free_plan_limit"}), 400
+        if "apify_check_interval" in payload:
+            try:
+                aiv = max(900, int(payload["apify_check_interval"]))
+                database.set_setting("apify_check_interval", str(aiv))
+            except (TypeError, ValueError):
+                return jsonify({"error": "Invalid apify_check_interval"}), 400
+        if "apify_monthly_budget" in payload:
+            try:
+                abg = max(0.5, float(payload["apify_monthly_budget"]))
+                database.set_setting("apify_monthly_budget", f"{abg:.2f}")
+            except (TypeError, ValueError):
+                return jsonify({"error": "Invalid apify_monthly_budget"}), 400
         return jsonify({"ok": True, "settings": database.get_all_settings()})
 
     return jsonify({"settings": database.get_all_settings()})

@@ -2653,29 +2653,81 @@ def _run_apify_actor_sync(actor_id: str, payload: Dict[str, Any], timeout_sec: i
     return None
 
 
-def _fetch_blinkit_via_apify(url: str, item_id: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Fetch Blinkit product pricing and stock via memo23~blinkit-scraper Apify actor."""
-    lat, lon = _pincode_to_lat_lng(pincode)
-    rows = _run_apify_actor_sync(
-        "memo23~blinkit-scraper",
-        {
-            "startUrls": [{"url": url}],
-            "latitude": lat,
-            "longitude": lon,
-            "setGeolocation": True,
-            "maxItems": 5,
-            "compact": False,
-        },
-        timeout_sec=65,
-    )
-    if not rows:
-        return None
+_apify_usage_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
 
-    row = next((r for r in rows if str(r.get("productId") or "") == str(item_id)), rows[0])
+
+def get_apify_usage_stats(force_refresh: bool = False, budget_usd: Optional[float] = None) -> Dict[str, Any]:
+    """Fetch current billing period Apify USD spend from /v2/users/me/usage/monthly (cached 60 min)."""
+    token = _get_apify_token()
+    if budget_usd is None:
+        try:
+            import database
+            budget_usd = float(database.get_setting("apify_monthly_budget", "4.50") or 4.50)
+        except Exception:
+            budget_usd = 4.50
+    budget = max(0.1, float(budget_usd))
+
+    if not token:
+        return {"configured": False, "ok": False, "error": "apify_api token not configured", "budget_usd": budget, "within_budget": False}
+
+    now = time.time()
+    cached = _apify_usage_cache.get("data")
+    if not force_refresh and cached and (now - float(_apify_usage_cache.get("ts") or 0)) < 3600:
+        used = float(cached.get("used_usd") or 0.0)
+        return {
+            **cached,
+            "budget_usd": round(budget, 2),
+            "remaining_usd": round(max(0.0, budget - used), 4),
+            "within_budget": used < budget,
+        }
+
+    try:
+        r = requests.get(
+            "https://api.apify.com/v2/users/me/usage/monthly",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return {"configured": True, "ok": False, "error": f"Apify usage API HTTP {r.status_code}", "budget_usd": budget, "within_budget": True}
+        d = (r.json() or {}).get("data") or {}
+        used = float(
+            d.get("totalUsageCreditsUsdAfterVolumeDiscount")
+            or d.get("totalUsageCreditsUsdBeforeVolumeDiscount")
+            or 0.0
+        )
+        cycle = d.get("usageCycle") or {}
+        base = {
+            "configured": True,
+            "ok": True,
+            "used_usd": round(used, 4),
+            "cycle_start": cycle.get("startAt"),
+            "cycle_end": cycle.get("endAt"),
+        }
+        _apify_usage_cache["ts"] = now
+        _apify_usage_cache["data"] = base
+        return {
+            **base,
+            "budget_usd": round(budget, 2),
+            "remaining_usd": round(max(0.0, budget - used), 4),
+            "within_budget": used < budget,
+        }
+    except Exception as exc:
+        return {"configured": True, "ok": False, "error": str(exc), "budget_usd": budget, "within_budget": True}
+
+
+def is_apify_within_budget(budget_usd: float = 4.50) -> bool:
+    """Return True if Apify spend is below monthly budget guard (or usage API unreachable)."""
+    stats = get_apify_usage_stats(force_refresh=False, budget_usd=budget_usd)
+    if stats.get("ok"):
+        return bool(stats.get("within_budget", True))
+    return True
+
+
+def _build_blinkit_product_from_row(row: Dict[str, Any], fallback_item_id: str, fallback_url: str, pincode: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Convert a memo23~blinkit-scraper dataset row into standard product dict."""
     title = str(row.get("name") or "").strip()
     if not title:
         return None
-
     price_val = float(row.get("price") or row.get("mrp") or 0.0)
     in_stock = bool(row.get("inStock", False))
     imgs = row.get("images")
@@ -2697,16 +2749,82 @@ def _fetch_blinkit_via_apify(url: str, item_id: str, pincode: Optional[str] = No
     return {
         "platform": "Blinkit",
         "platform_badge": "🟡 Blinkit",
-        "item_id": str(row.get("productId") or item_id),
+        "item_id": str(row.get("productId") or fallback_item_id),
         "title": title,
         "price": round(price_val, 2),
         "currency": "₹",
-        "url": row.get("productUrl") or url,
+        "url": row.get("productUrl") or fallback_url,
         "image_url": img_url,
         "pincode": str(pincode or "110001"),
         "in_stock": in_stock,
         "offers": _dedupe_offers(offers),
     }
+
+
+def fetch_blinkit_batch_via_apify(items: List[Dict[str, str]], pincode: str) -> Dict[str, Dict[str, Any]]:
+    """Batch multiple Blinkit product URLs for a single PIN into 1 Apify run to minimize actor start fees."""
+    if not items or not _get_apify_token():
+        return {}
+    lat, lon = _pincode_to_lat_lng(pincode)
+    start_urls = [{"url": it["url"]} for it in items if it.get("url")]
+    if not start_urls:
+        return {}
+    rows = _run_apify_actor_sync(
+        "memo23~blinkit-scraper",
+        {
+            "startUrls": start_urls,
+            "latitude": lat,
+            "longitude": lon,
+            "setGeolocation": True,
+            "maxItems": max(5, len(start_urls) * 2),
+            "compact": False,
+        },
+        timeout_sec=75,
+    )
+    if not rows:
+        return {}
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for it in items:
+        iid = str(it.get("item_id") or "")
+        url = it.get("url") or ""
+        matched = next(
+            (
+                r for r in rows
+                if str(r.get("productId") or "") == iid
+                or (iid and f"/prid/{iid}" in str(r.get("productUrl") or ""))
+            ),
+            None,
+        )
+        if not matched and len(items) == 1 and rows:
+            matched = rows[0]
+        if matched:
+            built = _build_blinkit_product_from_row(matched, iid, url, pincode)
+            if built:
+                results[iid] = built
+    return results
+
+
+def _fetch_blinkit_via_apify(url: str, item_id: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch Blinkit product pricing and stock via memo23~blinkit-scraper Apify actor."""
+    lat, lon = _pincode_to_lat_lng(pincode)
+    rows = _run_apify_actor_sync(
+        "memo23~blinkit-scraper",
+        {
+            "startUrls": [{"url": url}],
+            "latitude": lat,
+            "longitude": lon,
+            "setGeolocation": True,
+            "maxItems": 5,
+            "compact": False,
+        },
+        timeout_sec=65,
+    )
+    if not rows:
+        return None
+
+    row = next((r for r in rows if str(r.get("productId") or "") == str(item_id)), rows[0])
+    return _build_blinkit_product_from_row(row, item_id, url, pincode)
 
 
 def fetch_blinkit_product(url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -2724,6 +2842,98 @@ def fetch_blinkit_product(url: str, pincode: Optional[str] = None) -> Optional[D
         "lon": str(lon),
     }
     return _fetch_qcom_with_fallback([clean_target], hdrs, None, parse_blinkit_html, item_id, clean_target, pincode=pincode)
+
+
+def _build_zepto_product_from_row(matched: Dict[str, Any], fallback_item_id: str, clean_url: str, pin: str) -> Optional[Dict[str, Any]]:
+    """Convert a memo23~zepto-product-scraper dataset row into standard product dict."""
+    title = str(matched.get("name") or "").strip()
+    if not title:
+        return None
+    price_val = float(matched.get("discountedPrice") or matched.get("sellingPrice") or matched.get("mrp") or 0.0)
+    in_stock = bool(matched.get("inStock", False))
+    imgs = matched.get("images")
+    img_url = imgs[0] if isinstance(imgs, list) and imgs else matched.get("imageUrl")
+    offers: List[str] = []
+    try:
+        if matched.get("discountPercent") and float(matched["discountPercent"]) > 0:
+            offers.append(f"Zepto Discount: {int(round(float(matched['discountPercent'])))}% OFF")
+        if matched.get("zeptoPassPrice") and float(matched["zeptoPassPrice"]) > 0:
+            offers.append(f"Zepto Pass Price: ₹{float(matched['zeptoPassPrice']):,.2f}")
+    except (TypeError, ValueError):
+        pass
+    return {
+        "platform": "Zepto",
+        "platform_badge": "🟣 Zepto",
+        "item_id": str(matched.get("variantId") or fallback_item_id),
+        "title": title,
+        "price": round(price_val, 2),
+        "currency": "₹",
+        "url": matched.get("productUrl") or clean_url,
+        "image_url": img_url,
+        "pincode": pin,
+        "in_stock": in_stock,
+        "offers": _dedupe_offers(offers),
+    }
+
+
+def fetch_zepto_batch_via_apify(items: List[Dict[str, str]], pincode: str) -> Dict[str, Dict[str, Any]]:
+    """Batch multiple Zepto URLs for a single PIN into 1 Apify run; unreturned items stay cleanly OOS."""
+    if not items or not _get_apify_token():
+        return {}
+    pin = re.sub(r"\D", "", str(pincode or "110001"))[:6] or "110001"
+    start_urls = [{"url": it["url"].split("?")[0]} for it in items if it.get("url")]
+    if not start_urls:
+        return {}
+    rows = _run_apify_actor_sync(
+        "memo23~zepto-product-scraper",
+        {
+            "startUrls": start_urls,
+            "pincode": pin,
+            "maxItems": max(5, len(start_urls) * 2),
+            "compact": False,
+        },
+        timeout_sec=75,
+    )
+    if rows is None:
+        return {}
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for it in items:
+        iid = str(it.get("item_id") or "")
+        clean_url = (it.get("url") or "").split("?")[0]
+        target_low = iid.lower()
+        matched = next(
+            (
+                r for r in rows
+                if str(r.get("variantId") or "").lower() == target_low
+                or str(r.get("productId") or "").lower() == target_low
+                or (target_low and target_low in str(r.get("productUrl") or "").lower())
+            ),
+            None,
+        )
+        if matched:
+            built = _build_zepto_product_from_row(matched, iid, clean_url, pin)
+            if built:
+                results[iid] = built
+                continue
+
+        # Item not active at this dark store; avoid extra paid search runs during polling
+        m_slug = re.search(r"/pn/([^/]+)/", clean_url, re.I)
+        slug_title = m_slug.group(1).replace("-", " ").strip().title() if m_slug else f"Zepto Item {iid}"
+        results[iid] = {
+            "platform": "Zepto",
+            "platform_badge": "🟣 Zepto",
+            "item_id": iid,
+            "title": slug_title,
+            "price": 0.0,
+            "currency": "₹",
+            "url": clean_url,
+            "image_url": None,
+            "pincode": pin,
+            "in_stock": False,
+            "offers": [],
+        }
+    return results
 
 
 def _fetch_zepto_via_apify(url: str, item_id: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -2770,33 +2980,9 @@ def _fetch_zepto_via_apify(url: str, item_id: str, pincode: Optional[str] = None
             matched = _find_exact(s_rows)
 
     if matched:
-        title = str(matched.get("name") or "").strip()
-        if title:
-            price_val = float(matched.get("discountedPrice") or matched.get("sellingPrice") or matched.get("mrp") or 0.0)
-            in_stock = bool(matched.get("inStock", False))
-            imgs = matched.get("images")
-            img_url = imgs[0] if isinstance(imgs, list) and imgs else matched.get("imageUrl")
-            offers: List[str] = []
-            try:
-                if matched.get("discountPercent") and float(matched["discountPercent"]) > 0:
-                    offers.append(f"Zepto Discount: {int(round(float(matched['discountPercent'])))}% OFF")
-                if matched.get("zeptoPassPrice") and float(matched["zeptoPassPrice"]) > 0:
-                    offers.append(f"Zepto Pass Price: ₹{float(matched['zeptoPassPrice']):,.2f}")
-            except (TypeError, ValueError):
-                pass
-            return {
-                "platform": "Zepto",
-                "platform_badge": "🟣 Zepto",
-                "item_id": str(matched.get("variantId") or item_id),
-                "title": title,
-                "price": round(price_val, 2),
-                "currency": "₹",
-                "url": matched.get("productUrl") or clean_url,
-                "image_url": img_url,
-                "pincode": pin,
-                "in_stock": in_stock,
-                "offers": _dedupe_offers(offers),
-            }
+        built = _build_zepto_product_from_row(matched, item_id, clean_url, pin)
+        if built:
+            return built
 
     # Actor succeeded cleanly with no active stock at this PIN's dark store -> return clean Out-of-Stock object
     if slug_query:

@@ -266,6 +266,8 @@ def init_db() -> None:
             ("check_interval", default_interval),
             ("polling_paused", "0"),
             ("free_plan_limit", "0"),
+            ("apify_check_interval", "21600"),
+            ("apify_monthly_budget", "4.50"),
         ):
             cursor.execute(
                 "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
@@ -645,7 +647,8 @@ def get_all_active_products() -> List[Dict[str, Any]]:
                    COALESCE(is_in_stock, 1) AS is_in_stock,
                    COALESCE(offers, '[]') AS offers,
                    COALESCE(sellers, '[]') AS sellers,
-                   COALESCE(pincode_status, '{}') AS pincode_status
+                   COALESCE(pincode_status, '{}') AS pincode_status,
+                   last_checked_at
             FROM tracked_products
             WHERE is_active = 1
             """
@@ -1321,6 +1324,8 @@ def get_all_settings() -> Dict[str, str]:
         "check_interval": str(os.getenv("CHECK_INTERVAL", "900")),
         "polling_paused": "0",
         "free_plan_limit": "0",
+        "apify_check_interval": str(os.getenv("APIFY_CHECK_INTERVAL", "21600")),
+        "apify_monthly_budget": str(os.getenv("APIFY_MONTHLY_BUDGET", "4.50")),
     }
     try:
         with get_db_connection() as conn:

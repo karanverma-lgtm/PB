@@ -16,6 +16,7 @@ import hashlib
 import random
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 from dotenv import load_dotenv
 
@@ -1923,16 +1924,41 @@ async def send_alert_safely(
     return ok
 
 
+APIFY_PLATFORMS = {"Blinkit", "Zepto"}
+
+
+def _is_due_for_apify_check(item: Dict[str, Any], interval_sec: int) -> bool:
+    """Return True if an Apify-backed item (Blinkit/Zepto) is due for polling under its separate interval."""
+    last_raw = item.get("last_checked_at")
+    if not last_raw:
+        return True
+    txt = str(last_raw).strip()
+    try:
+        dt = datetime.strptime(txt[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - dt).total_seconds()
+        return elapsed >= max(60, int(interval_sec))
+    except Exception:
+        return True
+
+
 async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Background worker that polls active tracked products for price drops, stock changes,
-    multi-pincode availability, and offer updates. Respects runtime pause & interval settings.
+    multi-pincode availability, and offer updates. Respects runtime pause, interval & Apify budget settings.
     """
     runtime_settings = database.get_all_settings()
     try:
         desired_interval = max(60, int(runtime_settings.get("check_interval") or CHECK_INTERVAL))
     except (TypeError, ValueError):
         desired_interval = CHECK_INTERVAL
+    try:
+        apify_interval = max(900, int(runtime_settings.get("apify_check_interval") or 21600))
+    except (TypeError, ValueError):
+        apify_interval = 21600
+    try:
+        apify_budget = max(0.5, float(runtime_settings.get("apify_monthly_budget") or 4.50))
+    except (TypeError, ValueError):
+        apify_budget = 4.50
 
     current_job = getattr(context, "job", None)
     if current_job and getattr(context, "job_queue", None) and current_job.data != desired_interval:
@@ -1954,18 +1980,35 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not products:
         return
 
-    logger.info(f"Checking prices & stock for {len(products)} active tracked product(s)...")
+    due_products = [
+        p for p in products
+        if p.get("platform") not in APIFY_PLATFORMS or _is_due_for_apify_check(p, apify_interval)
+    ]
+    if not due_products:
+        logger.debug("No tracked products due for this polling cycle.")
+        return
 
-    # Deduplicate network calls by (platform, item_id, pin) across all products & their configured PINs
-    unique_fetches: Dict[tuple, str] = {}
-    for p in products:
+    logger.info(f"Checking prices & stock for {len(due_products)}/{len(products)} due tracked product(s)...")
+
+    # Deduplicate network calls by (platform, item_id, pin) and partition Apify batches
+    standard_fetches: Dict[tuple, str] = {}
+    apify_groups: Dict[tuple, list] = {}
+    apify_seen: set = set()
+    for p in due_products:
+        plat = p.get("platform", "Unknown")
+        item_key = p.get("item_id") or p["url"]
         pins = p.get("pincodes") or database.parse_pincodes(p.get("pincode")) or [database.get_user_pincode(p["user_id"])]
         for pin in pins:
-            key = (p.get("platform", "Unknown"), p.get("item_id") or p["url"], pin)
-            unique_fetches.setdefault(key, p["url"])
+            key = (plat, item_key, pin)
+            if plat in APIFY_PLATFORMS:
+                if key not in apify_seen:
+                    apify_seen.add(key)
+                    apify_groups.setdefault((plat, pin), []).append({"item_id": item_key, "url": p["url"]})
+            else:
+                standard_fetches.setdefault(key, p["url"])
 
     fetch_cache: Dict[tuple, Optional[dict]] = {}
-    for (platform_key, item_key, pin_key), fetch_url in unique_fetches.items():
+    for (platform_key, item_key, pin_key), fetch_url in standard_fetches.items():
         try:
             prod_data = await run_blocking(product_service.fetch_product, fetch_url, pin_key)
             fetch_cache[(platform_key, item_key, pin_key)] = prod_data
@@ -1975,7 +2018,27 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             fetch_cache[(platform_key, item_key, pin_key)] = None
             await asyncio.sleep(random.uniform(1.0, 2.0))
 
-    for item in products:
+    if apify_groups:
+        within_budget = await run_blocking(product_service.is_apify_within_budget, apify_budget)
+        if not within_budget:
+            logger.warning(f"Apify monthly budget guard reached (>= ${apify_budget:.2f}). Skipping Blinkit/Zepto polling.")
+        else:
+            for (plat_key, pin_key), batch_items in apify_groups.items():
+                try:
+                    if plat_key == "Blinkit":
+                        batch_map = await run_blocking(product_service.fetch_blinkit_batch_via_apify, batch_items, pin_key)
+                    else:
+                        batch_map = await run_blocking(product_service.fetch_zepto_batch_via_apify, batch_items, pin_key)
+                    for it in batch_items:
+                        iid = it["item_id"]
+                        if iid in batch_map:
+                            fetch_cache[(plat_key, iid, pin_key)] = batch_map[iid]
+                        elif not product_service._get_apify_token():
+                            fetch_cache[(plat_key, iid, pin_key)] = await run_blocking(product_service.fetch_product, it["url"], pin_key)
+                except Exception as e:
+                    logger.error(f"Error in batched Apify check for {plat_key} (PIN {pin_key}): {e}")
+
+    for item in due_products:
         product_id = item["id"]
         target_price = item["target_price"]
         chat_id = item["chat_id"]
