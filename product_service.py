@@ -2618,10 +2618,105 @@ def parse_blinkit_html(raw_html: str, item_id: str, url: str, pincode: Optional[
     }
 
 
+def _get_apify_token() -> str:
+    """Return configured Apify API token from environment variables."""
+    return (
+        os.getenv("apify_api")
+        or os.getenv("APIFY_API_TOKEN")
+        or os.getenv("APIFY_TOKEN")
+        or ""
+    ).strip().strip('"').strip("'")
+
+
+def _run_apify_actor_sync(actor_id: str, payload: Dict[str, Any], timeout_sec: int = 65) -> Optional[List[Dict[str, Any]]]:
+    """Invoke an Apify actor synchronously and return its dataset items list, or None on failure."""
+    token = _get_apify_token()
+    if not token:
+        return None
+    endpoint = f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items?timeout={int(timeout_sec)}"
+    try:
+        r = requests.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=int(timeout_sec) + 15,
+        )
+        if r.status_code in (200, 201):
+            data = r.json()
+            if isinstance(data, list):
+                return data
+            logger.debug(f"Apify {actor_id} returned non-list payload: {type(data)}")
+            return None
+        logger.warning(f"Apify {actor_id} HTTP {r.status_code}: {r.text[:200]}")
+    except Exception as exc:
+        logger.warning(f"Apify {actor_id} request error: {exc}")
+    return None
+
+
+def _fetch_blinkit_via_apify(url: str, item_id: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch Blinkit product pricing and stock via memo23~blinkit-scraper Apify actor."""
+    lat, lon = _pincode_to_lat_lng(pincode)
+    rows = _run_apify_actor_sync(
+        "memo23~blinkit-scraper",
+        {
+            "startUrls": [{"url": url}],
+            "latitude": lat,
+            "longitude": lon,
+            "setGeolocation": True,
+            "maxItems": 5,
+            "compact": False,
+        },
+        timeout_sec=65,
+    )
+    if not rows:
+        return None
+
+    row = next((r for r in rows if str(r.get("productId") or "") == str(item_id)), rows[0])
+    title = str(row.get("name") or "").strip()
+    if not title:
+        return None
+
+    price_val = float(row.get("price") or row.get("mrp") or 0.0)
+    in_stock = bool(row.get("inStock", False))
+    imgs = row.get("images")
+    img_url = (
+        row.get("imageUrl")
+        or (imgs[0] if isinstance(imgs, list) and imgs else None)
+        or row.get("image")
+    )
+    offers: List[str] = []
+    if row.get("offer"):
+        offers.append(str(row["offer"]).strip())
+    dp = row.get("discountPercent")
+    try:
+        if dp and float(dp) > 0:
+            offers.append(f"Blinkit Discount: {int(round(float(dp)))}% OFF")
+    except (TypeError, ValueError):
+        pass
+
+    return {
+        "platform": "Blinkit",
+        "platform_badge": "🟡 Blinkit",
+        "item_id": str(row.get("productId") or item_id),
+        "title": title,
+        "price": round(price_val, 2),
+        "currency": "₹",
+        "url": row.get("productUrl") or url,
+        "image_url": img_url,
+        "pincode": str(pincode or "110001"),
+        "in_stock": in_stock,
+        "offers": _dedupe_offers(offers),
+    }
+
+
 def fetch_blinkit_product(url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Fetch live Blinkit product details for the specified delivery pincode."""
     clean_target = clean_url_from_text(url)
     item_id = extract_blinkit_id(clean_target)
+    if _get_apify_token():
+        apify_res = _fetch_blinkit_via_apify(clean_target, item_id, pincode=pincode)
+        if apify_res:
+            return apify_res
     lat, lon = _pincode_to_lat_lng(pincode)
     hdrs = {
         **HEADERS,
@@ -2629,6 +2724,96 @@ def fetch_blinkit_product(url: str, pincode: Optional[str] = None) -> Optional[D
         "lon": str(lon),
     }
     return _fetch_qcom_with_fallback([clean_target], hdrs, None, parse_blinkit_html, item_id, clean_target, pincode=pincode)
+
+
+def _fetch_zepto_via_apify(url: str, item_id: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch Zepto product pricing and stock via memo23~zepto-product-scraper Apify actor."""
+    pin = re.sub(r"\D", "", str(pincode or "110001"))[:6] or "110001"
+    clean_url = url.split("?")[0]
+    rows = _run_apify_actor_sync(
+        "memo23~zepto-product-scraper",
+        {
+            "startUrls": [{"url": clean_url}],
+            "pincode": pin,
+            "maxItems": 5,
+            "compact": False,
+        },
+        timeout_sec=65,
+    )
+    if rows is None:
+        return None
+
+    def _find_exact(dataset: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        target_id = str(item_id).lower()
+        for r in dataset:
+            if str(r.get("variantId") or "").lower() == target_id or str(r.get("productId") or "").lower() == target_id:
+                return r
+        return None
+
+    matched = _find_exact(rows) or (rows[0] if rows else None)
+
+    m_slug = re.search(r"/pn/([^/]+)/", clean_url, re.I)
+    slug_query = m_slug.group(1).replace("-", " ").strip() if m_slug else ""
+
+    if not matched and slug_query:
+        s_rows = _run_apify_actor_sync(
+            "memo23~zepto-product-scraper",
+            {
+                "searchQueries": [slug_query],
+                "pincode": pin,
+                "maxItems": 5,
+                "compact": False,
+            },
+            timeout_sec=65,
+        )
+        if s_rows:
+            matched = _find_exact(s_rows)
+
+    if matched:
+        title = str(matched.get("name") or "").strip()
+        if title:
+            price_val = float(matched.get("discountedPrice") or matched.get("sellingPrice") or matched.get("mrp") or 0.0)
+            in_stock = bool(matched.get("inStock", False))
+            imgs = matched.get("images")
+            img_url = imgs[0] if isinstance(imgs, list) and imgs else matched.get("imageUrl")
+            offers: List[str] = []
+            try:
+                if matched.get("discountPercent") and float(matched["discountPercent"]) > 0:
+                    offers.append(f"Zepto Discount: {int(round(float(matched['discountPercent'])))}% OFF")
+                if matched.get("zeptoPassPrice") and float(matched["zeptoPassPrice"]) > 0:
+                    offers.append(f"Zepto Pass Price: ₹{float(matched['zeptoPassPrice']):,.2f}")
+            except (TypeError, ValueError):
+                pass
+            return {
+                "platform": "Zepto",
+                "platform_badge": "🟣 Zepto",
+                "item_id": str(matched.get("variantId") or item_id),
+                "title": title,
+                "price": round(price_val, 2),
+                "currency": "₹",
+                "url": matched.get("productUrl") or clean_url,
+                "image_url": img_url,
+                "pincode": pin,
+                "in_stock": in_stock,
+                "offers": _dedupe_offers(offers),
+            }
+
+    # Actor succeeded cleanly with no active stock at this PIN's dark store -> return clean Out-of-Stock object
+    if slug_query:
+        return {
+            "platform": "Zepto",
+            "platform_badge": "🟣 Zepto",
+            "item_id": item_id,
+            "title": slug_query.title(),
+            "price": 0.0,
+            "currency": "₹",
+            "url": clean_url,
+            "image_url": None,
+            "pincode": pin,
+            "in_stock": False,
+            "offers": [],
+        }
+    return None
 
 
 def extract_zepto_id(url: str) -> str:
@@ -2708,6 +2893,10 @@ def fetch_zepto_product(url: str, pincode: Optional[str] = None) -> Optional[Dic
     """Fetch live Zepto product details for the specified delivery pincode."""
     clean_target = clean_url_from_text(url)
     item_id = extract_zepto_id(clean_target)
+    if _get_apify_token():
+        apify_res = _fetch_zepto_via_apify(clean_target, item_id, pincode=pincode)
+        if apify_res:
+            return apify_res
     return _fetch_qcom_with_fallback([clean_target], HEADERS, None, parse_zepto_html, item_id, clean_target, pincode=pincode)
 
 
