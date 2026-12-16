@@ -1147,6 +1147,31 @@ def log_alert(
         pass
 
 
+def has_recent_offer_alert(product_id: int, hours: int = 24) -> bool:
+    """Return True if an offer_change alert was already sent for this product within the last `hours` hours."""
+    if not product_id or hours <= 0:
+        return False
+    try:
+        window = f"-{int(hours)} hours"
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT 1
+                FROM alert_logs
+                WHERE product_id = ?
+                  AND alert_type = 'offer_change'
+                  AND delivery_status = 'sent'
+                  AND created_at >= datetime('now', ?)
+                LIMIT 1
+                """,
+                (int(product_id), window),
+            )
+            return cursor.fetchone() is not None
+    except Exception:
+        return False
+
+
 def get_alert_logs(limit: int = 200, alert_type: str = "all") -> List[Dict[str, Any]]:
     """Retrieve recent alert delivery logs joined with user profile info."""
     clauses = []

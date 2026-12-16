@@ -45,6 +45,7 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 900))
 RESTOCK_ONLY_TARGET = 999999999.0
 DEFAULT_PRODUCT_PINCODES = ("121002", "125103", "127021")
+OFFER_ALERT_COOLDOWN_HOURS = int(os.getenv("OFFER_ALERT_COOLDOWN_HOURS", 24))
 
 # Setup Logging
 logging.basicConfig(
@@ -168,6 +169,71 @@ def format_sellers_block(sellers: list | None, fallback_seller: str | None = Non
     if fallback_seller:
         return f"🏬 <b>Seller:</b> <code>{html.escape(fallback_seller)}</code>\n"
     return ""
+
+
+def _normalize_offer_fingerprint(text: str) -> str:
+    """Normalize offer text to ignore currency/punctuation/decimal/prefix formatting churn."""
+    s = " ".join(str(text or "").lower().split())
+    s = re.sub(
+        r"^(?:bank offer|instant bank discount|cashback|partner offers?|no cost emi|coupon|special price)\s*:\s*",
+        "",
+        s,
+    )
+    s = re.sub(r"(?:₹|rs\.?|inr)\s*", "inr ", s)
+    s = re.sub(r"(?<=\d),(?=\d)", "", s)
+    s = re.sub(r"(\d)\.0+\b", r"\1", s)
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return " ".join(s.split())
+
+
+def _is_boilerplate_offer(text: str) -> bool:
+    """Return True for evergreen/low-signal cards (GST partner, Amazon Pay ICICI, plain EMI) that oscillate frequently."""
+    low = " ".join(str(text or "").lower().split())
+    if not low:
+        return True
+    if any(k in low for k in ("partner offer", "gst invoice", "business purchase", "amazon pay icici", "amazon pay balance")):
+        return True
+    if "no cost emi" in low or "emi starts at" in low or "emi interest savings" in low:
+        has_instant_discount = bool(
+            re.search(r"(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?\s*(?:off|discount|instant)", low)
+            or re.search(r"\d+\s*%\s*(?:off|discount|instant)", low)
+        )
+        if not has_instant_discount:
+            return True
+    return False
+
+
+def detect_new_meaningful_offers(prev_offers: list, curr_offers: list) -> list:
+    """Return only newly added, non-boilerplate offers whose normalized fingerprint is not in prev_offers."""
+    seen_fps = {_normalize_offer_fingerprint(o) for o in (prev_offers or []) if str(o).strip()}
+    new_items = []
+    new_fps = set()
+    for raw in (curr_offers or []):
+        txt = str(raw).strip()
+        if not txt or _is_boilerplate_offer(txt):
+            continue
+        fp = _normalize_offer_fingerprint(txt)
+        if fp and fp not in seen_fps and fp not in new_fps:
+            new_fps.add(fp)
+            new_items.append(txt)
+    return new_items
+
+
+def merge_offers_history(prev_offers: list, curr_offers: list, limit: int = 25) -> list:
+    """Merge current and prior offers deduplicated by fingerprint so A/B layout flips stay remembered."""
+    merged = []
+    seen = set()
+    for raw in list(curr_offers or []) + list(prev_offers or []):
+        txt = str(raw).strip()
+        if not txt:
+            continue
+        fp = _normalize_offer_fingerprint(txt)
+        if fp and fp not in seen:
+            seen.add(fp)
+            merged.append(txt)
+            if len(merged) >= limit:
+                break
+    return merged
 
 
 def build_offers_message(product: dict, user_pin: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -1934,7 +2000,11 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             clean_curr_offers = [str(o).strip() for o in curr_offers if str(o).strip()]
             prev_offers = item.get("offers") or []
             clean_prev_offers = [str(o).strip() for o in prev_offers if str(o).strip()]
-            offers_changed = bool(clean_curr_offers and sorted(clean_curr_offers) != sorted(clean_prev_offers))
+            new_offers = detect_new_meaningful_offers(clean_prev_offers, clean_curr_offers)
+            offers_changed = bool(
+                new_offers
+                and not database.has_recent_offer_alert(product_id, hours=OFFER_ALERT_COOLDOWN_HOURS)
+            )
 
             prev_pin_status = item.get("pincode_status") or {}
             any_in_stock = any(curr_pin_status.values())
@@ -2012,7 +2082,7 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 )
                 await asyncio.sleep(0.5)
             elif offers_changed:
-                database.update_product_offers(product_id, clean_curr_offers)
+                database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
                 offer_lines = "\n".join(f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers)
                 offer_kb = InlineKeyboardMarkup([
                     [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
@@ -2037,8 +2107,6 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     alert_type="offer_change", product_id=product_id, platform=platform, title=title,
                 )
                 await asyncio.sleep(0.5)
-            elif clean_prev_offers and not clean_curr_offers:
-                database.update_product_offers(product_id, [])
             continue
 
         # ====================================================
@@ -2066,7 +2134,11 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         title_escaped = html.escape(title[:75])
         badge_escaped = html.escape(badge)
         offers_block = format_offers_block(prod_data.get("offers"))
-        offers_changed = bool(clean_curr_offers and sorted(clean_curr_offers) != sorted(clean_prev_offers))
+        new_offers = detect_new_meaningful_offers(clean_prev_offers, clean_curr_offers)
+        offers_changed = bool(
+            new_offers
+            and not database.has_recent_offer_alert(product_id, hours=OFFER_ALERT_COOLDOWN_HOURS)
+        )
 
         if prev_stock == 1 and curr_stock is False:
             database.update_product_stock_status(product_id, is_in_stock=False)
@@ -2190,8 +2262,8 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             await asyncio.sleep(0.5)
 
         elif offers_changed:
-            database.update_product_offers(product_id, clean_curr_offers)
-            logger.info(f"Offer Change Triggered: #{product_id} on {platform} with {len(clean_curr_offers)} offer(s)")
+            database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
+            logger.info(f"Offer Change Triggered: #{product_id} on {platform} with {len(new_offers)} new offer(s)")
 
             offer_lines = "\n".join(
                 f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers
@@ -2221,8 +2293,6 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             await asyncio.sleep(0.5)
 
         else:
-            if clean_prev_offers and not clean_curr_offers:
-                database.update_product_offers(product_id, [])
             logger.debug(f"Silent check #{product_id} on {platform}: {new_price} > target {target_price}")
 
 
