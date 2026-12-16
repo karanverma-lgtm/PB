@@ -607,7 +607,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     text = (
         f"👋 <b>Welcome to Price Drop Alert Bot, {name}!</b>\n\n"
-        "🛍️ Never miss a deal! Send me any product link from <b>11 major platforms</b>, set your desired target price, "
+        "🛍️ Never miss a deal! Send me any product link from <b>14 major platforms</b>, set your desired target price, "
         "and I will notify you when price drops, when out-of-stock items restock, or when new offers and coupons appear!\n\n"
         "⚡ <b>Supported Platforms:</b>\n"
         "• 📦 <b>Amazon India & Global</b> (<code>amazon.in</code>, <code>amzn.to</code>)\n"
@@ -620,7 +620,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• 🟢 <b>JioMart</b> (<code>jiomart.com</code>)\n"
         "• 🔴 <b>Reliance Digital</b> (<code>reliancedigital.in</code>)\n"
         "• ⚪ <b>Croma</b> (<code>croma.com</code>)\n"
-        "• 🌌 <b>Samsung India</b> (<code>samsung.com/in</code>)\n\n"
+        "• 🌌 <b>Samsung India</b> (<code>samsung.com/in</code>)\n"
+        "• 🟠 <b>Swiggy Instamart</b> (<code>swiggy.com</code>)\n"
+        "• 🟡 <b>Blinkit</b> (<code>blinkit.com</code>)\n"
+        "• 🟣 <b>Zepto</b> (<code>zeptonow.com</code>, <code>zepto.com</code>)\n\n"
         f"📍 <b>Active Delivery PIN:</b> <code>{user_pin}</code> (Change with <code>/pincode &lt;PIN&gt;</code>)\n\n"
         "⚡ <b>How to use:</b>\n"
         "1. Simply <b>paste or share any product link</b> into this chat.\n"
@@ -777,7 +780,10 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     for arg in context.args:
         arg_clean = arg.strip()
-        if arg_clean.startswith("http://") or arg_clean.startswith("https://") or "amazon." in arg_clean or "amzn." in arg_clean or "flipkart." in arg_clean:
+        if (
+            arg_clean.startswith(("http://", "https://"))
+            or product_service.detect_platform(arg_clean) != "Unknown"
+        ):
             url = arg_clean
         else:
             try:
@@ -958,6 +964,9 @@ async def list_products_command(update: Update, context: ContextTypes.DEFAULT_TY
         "Tira": "✨",
         "Meesho": "🛍️",
         "Savana": "👗",
+        "Swiggy": "🟠",
+        "Blinkit": "🟡",
+        "Zepto": "🟣",
     }
 
     chunks = []
@@ -2360,7 +2369,7 @@ def main() -> None:
     print("\n" + "=" * 65)
     print("🛍️ Multi-Platform Price Drop Bot (@Stockmightybot) Live!")
     print("=" * 65)
-    print("Monitoring 11 Platforms: Amazon, Flipkart, Myntra, Nykaa, Tira, Meesho, Savana, JioMart, Reliance Digital, Croma & Samsung...\n")
+    print("Monitoring 14 Platforms: Amazon, Flipkart, Myntra, Nykaa, Tira, Meesho, Savana, JioMart, Reliance Digital, Croma, Samsung, Swiggy, Blinkit & Zepto...\n")
 
     app.run_polling(drop_pending_updates=True)
 

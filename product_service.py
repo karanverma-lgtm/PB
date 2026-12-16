@@ -1,16 +1,20 @@
 """Product Scraping & Price Extraction Service for Indian & Global E-Commerce.
 
-Supports 10 major platforms:
+Supports 14 major platforms:
 1. Amazon (amazon.in, amazon.com, amzn.to, amzn.in)
 2. Flipkart (flipkart.com, dl.flipkart.com)
 3. Myntra (myntra.com)
 4. Nykaa (nykaa.com)
 5. Tira Beauty (tirabeauty.com)
 6. Meesho (meesho.com)
-7. JioMart (jiomart.com)
-8. Reliance Digital (reliancedigital.in)
-9. Croma (croma.com)
-10. Samsung India (samsung.com/in)
+7. Savana (savana.com, sharein.savana.com)
+8. JioMart (jiomart.com)
+9. Reliance Digital (reliancedigital.in)
+10. Croma (croma.com)
+11. Samsung India (samsung.com/in)
+12. Swiggy Instamart (swiggy.com)
+13. Blinkit (blinkit.com)
+14. Zepto (zeptonow.com, zepto.com)
 
 Uses curl_cffi for realistic browser TLS fingerprinting, location cookies,
 and robust selector cascading to reliably extract live prices, titles, images, and item IDs.
@@ -240,7 +244,7 @@ def clean_url_from_text(raw_text: str) -> str:
 
 
 def detect_platform(url_or_text: str) -> str:
-    """Detect whether a link is from Amazon, Flipkart, JioMart, Reliance Digital, Croma, Samsung, Myntra, Nykaa, Tira, Meesho, or Savana."""
+    """Detect platform from URL or ASIN across 14 supported Indian e-commerce & quick-commerce stores."""
     text = url_or_text.lower().strip()
     if "reliancedigital.in" in text:
         return "RelianceDigital"
@@ -262,6 +266,12 @@ def detect_platform(url_or_text: str) -> str:
         return "Meesho"
     if "savana.com" in text or "sharein.savana.com" in text:
         return "Savana"
+    if "swiggy.com" in text:
+        return "Swiggy"
+    if "blinkit.com" in text:
+        return "Blinkit"
+    if "zeptonow.com" in text or "zepto.com" in text:
+        return "Zepto"
     if "amazon." in text or "amzn." in text or re.match(r"^[A-Z0-9]{10}$", url_or_text.strip()):
         return "Amazon"
     return "Unknown"
@@ -2274,6 +2284,434 @@ def fetch_savana_product(url: str, pincode: Optional[str] = None) -> Optional[Di
 
 
 # =====================================================================
+# 12–14. Quick-Commerce Scrapers (Swiggy Instamart, Blinkit, Zepto)
+# =====================================================================
+
+_PIN_COORDS: Dict[str, tuple] = {
+    "110001": (28.6328, 77.2197),   # New Delhi
+    "121002": (28.4089, 77.3178),   # Faridabad
+    "125103": (29.0912, 75.9553),   # Hansi / Hisar region
+    "127021": (28.7975, 76.1322),   # Bhiwani
+    "201301": (28.5355, 77.3910),   # Noida
+    "122001": (28.4595, 77.0266),   # Gurugram
+    "400001": (18.9388, 72.8354),   # Mumbai
+    "560001": (12.9716, 77.5946),   # Bengaluru
+    "500001": (17.3850, 78.4867),   # Hyderabad
+    "600001": (13.0827, 80.2707),   # Chennai
+    "700001": (22.5726, 88.3639),   # Kolkata
+    "411001": (18.5204, 73.8567),   # Pune
+    "380001": (23.0225, 72.5714),   # Ahmedabad
+    "302001": (26.9124, 75.7873),   # Jaipur
+    "160001": (30.7333, 76.7794),   # Chandigarh
+    "226001": (26.8467, 80.9462),   # Lucknow
+}
+
+_PREFIX_COORDS: Dict[str, tuple] = {
+    "110": (28.6328, 77.2197),
+    "121": (28.4089, 77.3178),
+    "122": (28.4595, 77.0266),
+    "125": (29.0912, 75.9553),
+    "127": (28.7975, 76.1322),
+    "201": (28.5355, 77.3910),
+    "400": (18.9388, 72.8354),
+    "411": (18.5204, 73.8567),
+    "500": (17.3850, 78.4867),
+    "560": (12.9716, 77.5946),
+    "600": (13.0827, 80.2707),
+    "700": (22.5726, 88.3639),
+    "380": (23.0225, 72.5714),
+    "302": (26.9124, 75.7873),
+    "160": (30.7333, 76.7794),
+    "226": (26.8467, 80.9462),
+}
+
+
+def _pincode_to_lat_lng(pincode: Optional[str]) -> tuple:
+    """Resolve Indian 6-digit PIN code to approximate (lat, lng) coordinates for quick-commerce dark stores."""
+    pin = re.sub(r"\D", "", str(pincode or ""))[:6]
+    if pin in _PIN_COORDS:
+        return _PIN_COORDS[pin]
+    if len(pin) >= 3 and pin[:3] in _PREFIX_COORDS:
+        return _PREFIX_COORDS[pin[:3]]
+    return (28.6139, 77.2090)
+
+
+def _extract_ld_product_fields(soup: BeautifulSoup) -> Dict[str, Any]:
+    """Extract name, image, price, and availability from application/ld+json Product nodes."""
+    out: Dict[str, Any] = {}
+    for s in soup.find_all("script", type="application/ld+json"):
+        raw = (s.string or "").strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+
+        candidates: List[Dict[str, Any]] = []
+        if isinstance(data, list):
+            candidates = [d for d in data if isinstance(d, dict)]
+        elif isinstance(data, dict):
+            if isinstance(data.get("@graph"), list):
+                candidates.extend([d for d in data["@graph"] if isinstance(d, dict)])
+            candidates.append(data)
+
+        for node in candidates:
+            t_val = node.get("@type")
+            is_product = (
+                t_val == "Product"
+                or (isinstance(t_val, list) and "Product" in t_val)
+            )
+            if not is_product:
+                continue
+            if node.get("name") and not out.get("title"):
+                out["title"] = _html.unescape(str(node["name"]).strip())
+            img = node.get("image")
+            if img and not out.get("image_url"):
+                if isinstance(img, list) and img:
+                    first = img[0]
+                    out["image_url"] = first.get("url") if isinstance(first, dict) else str(first)
+                elif isinstance(img, dict):
+                    out["image_url"] = img.get("url")
+                elif isinstance(img, str):
+                    out["image_url"] = img
+
+            offers = node.get("offers")
+            offer_obj = offers[0] if isinstance(offers, list) and offers else (offers if isinstance(offers, dict) else {})
+            if isinstance(offer_obj, dict):
+                p_raw = offer_obj.get("price") or (offer_obj.get("priceSpecification") or {}).get("price")
+                if p_raw is not None:
+                    try:
+                        p_num = float(str(p_raw).replace(",", "").strip())
+                        if p_num > 0:
+                            out["price"] = p_num
+                    except (TypeError, ValueError):
+                        pass
+                avail = str(offer_obj.get("availability") or "")
+                if "outofstock" in avail.lower() or "soldout" in avail.lower():
+                    out["in_stock"] = False
+                elif "instock" in avail.lower():
+                    out.setdefault("in_stock", True)
+            if out.get("title") and out.get("price"):
+                return out
+    return out
+
+
+def _fetch_qcom_with_fallback(
+    target_urls: List[str],
+    headers: Dict[str, str],
+    cookies: Optional[Dict[str, str]],
+    parser_fn,
+    item_id: str,
+    canon_url: str,
+    pincode: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Try direct curl_cffi, Webshare proxies, then Camoufox stealth browser for quick-commerce links."""
+    attempts: List[Optional[Dict[str, str]]] = [None]
+    pool = _get_proxy_pool()
+    for idx in range(min(3, len(pool))):
+        px = get_proxy_dict(idx)
+        if px:
+            attempts.append(px)
+
+    for target_url in target_urls:
+        for px in attempts:
+            try:
+                r = requests.get(
+                    target_url,
+                    impersonate="chrome124",
+                    headers=headers,
+                    cookies=cookies or None,
+                    proxies=px,
+                    allow_redirects=True,
+                    timeout=15,
+                )
+                if r.status_code == 200 and r.text:
+                    parsed = parser_fn(r.text, item_id, canon_url, pincode=pincode)
+                    if parsed:
+                        return parsed
+            except Exception as exc:
+                logger.debug(f"Q-Com HTTP fetch failed on {target_url[:60]}: {exc}")
+
+    if CAMOUFOX_AVAILABLE:
+        for target_url in target_urls[:1]:
+            try:
+                cam_html = fetch_page_with_camoufox(target_url, pincode=pincode)
+                if cam_html:
+                    parsed = parser_fn(cam_html, item_id, canon_url, pincode=pincode)
+                    if parsed:
+                        return parsed
+            except Exception as exc:
+                logger.debug(f"Q-Com Camoufox failed on {target_url[:60]}: {exc}")
+    return None
+
+
+def extract_swiggy_id(url: str) -> str:
+    """Extract item ID from Swiggy Instamart URL."""
+    m = re.search(r"/(?:item|p)/([A-Za-z0-9_-]+)", url)
+    if m:
+        return m.group(1)
+    import hashlib
+    return "SWG_" + hashlib.md5(url.encode("utf-8")).hexdigest()[:10].upper()
+
+
+def parse_swiggy_html(raw_html: str, item_id: str, url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Parse Swiggy Instamart SSR HTML (LD+JSON, ___INITIAL_STATE___, OpenGraph) into product dict."""
+    if not raw_html or len(raw_html) < 50:
+        return None
+    low = raw_html.lower()
+    if ("just a moment" in low or "challenge-platform" in low) and "schema.org" not in low:
+        return None
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    ld = _extract_ld_product_fields(soup)
+    title = ld.get("title")
+    price = ld.get("price")
+    img_url = ld.get("image_url")
+    in_stock = ld.get("in_stock", True)
+
+    if not title:
+        og_t = soup.find("meta", property="og:title")
+        if og_t and og_t.get("content"):
+            t_raw = _html.unescape(og_t["content"].strip())
+            t_raw = re.sub(r"^Buy\s+", "", t_raw, flags=re.I)
+            t_raw = re.sub(r"\s+Online.*At\s+Best\s+Price.*$", "", t_raw, flags=re.I)
+            title = t_raw.strip()
+
+    if not img_url:
+        og_i = soup.find("meta", property="og:image")
+        if og_i and og_i.get("content"):
+            img_url = og_i["content"].strip()
+
+    if price is None:
+        m_init = re.search(r'"(?:offer_price|offerPrice|price)"\s*:\s*(\d+(?:\.\d+)?)', raw_html)
+        if m_init:
+            try:
+                p_val = float(m_init.group(1))
+                if p_val > 0:
+                    price = p_val
+            except ValueError:
+                pass
+
+    if price is None:
+        og_d = soup.find("meta", property="og:description")
+        desc = og_d.get("content", "") if og_d else ""
+        m_desc = re.search(r"(?:Rs\.?|₹)\s*([\d,]+(?:\.\d+)?)", desc)
+        if m_desc:
+            try:
+                price = float(m_desc.group(1).replace(",", ""))
+            except ValueError:
+                pass
+
+    if re.search(r'"(?:in_stock|inStock|isAvailable)"\s*:\s*false', raw_html, re.I) or "currently unavailable" in low or "out of stock" in low and '"instock"' not in low:
+        if re.search(r'"(?:in_stock|inStock|isAvailable)"\s*:\s*false', raw_html, re.I):
+            in_stock = False
+
+    if not title or (in_stock and (not price or price <= 0)):
+        return None
+
+    return {
+        "platform": "Swiggy",
+        "platform_badge": "🟠 Swiggy Instamart",
+        "item_id": item_id,
+        "title": title,
+        "price": round(float(price or 0.0), 2),
+        "currency": "₹",
+        "url": url,
+        "image_url": img_url,
+        "pincode": str(pincode or "110001"),
+        "in_stock": in_stock,
+        "offers": [],
+    }
+
+
+def fetch_swiggy_product(url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch live Swiggy Instamart product details for the specified delivery pincode."""
+    clean_target = clean_url_from_text(url)
+    item_id = extract_swiggy_id(clean_target)
+    stores_url = (
+        f"https://www.swiggy.com/stores/instamart/item/{item_id}"
+        if not item_id.startswith("SWG_")
+        else clean_target.replace("/instamart/item/", "/stores/instamart/item/")
+    )
+    lat, lng = _pincode_to_lat_lng(pincode)
+    hdrs = {
+        **HEADERS,
+        "lat": str(lat),
+        "lng": str(lng),
+    }
+    cookies = {
+        "userLocation": urllib.parse.quote(json.dumps({"lat": lat, "lng": lng, "address": f"India {pincode or '110001'}"})),
+    }
+    targets = [stores_url] if stores_url == clean_target else [stores_url, clean_target]
+    return _fetch_qcom_with_fallback(targets, hdrs, cookies, parse_swiggy_html, item_id, stores_url, pincode=pincode)
+
+
+def extract_blinkit_id(url: str) -> str:
+    """Extract product ID (prid) from Blinkit URL."""
+    m = re.search(r"/(?:prid|p)/([A-Za-z0-9_-]+)", url)
+    if m:
+        return m.group(1)
+    import hashlib
+    return "BLK_" + hashlib.md5(url.encode("utf-8")).hexdigest()[:10].upper()
+
+
+def parse_blinkit_html(raw_html: str, item_id: str, url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Parse Blinkit HTML / embedded state / LD+JSON into product dict; reject WAF/Error pages."""
+    if not raw_html or len(raw_html) < 50:
+        return None
+    low = raw_html.lower()
+    if "<title>blinkit | error page</title>" in low or "cf-error-details" in low or ("just a moment" in low and "schema.org" not in low):
+        return None
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    ld = _extract_ld_product_fields(soup)
+    title = ld.get("title")
+    price = ld.get("price")
+    img_url = ld.get("image_url")
+    in_stock = ld.get("in_stock", True)
+
+    if not title:
+        og_t = soup.find("meta", property="og:title")
+        if og_t and og_t.get("content"):
+            t_cand = _html.unescape(og_t["content"].strip())
+            if "error page" not in t_cand.lower():
+                title = re.sub(r"\s*\|\s*Blinkit.*$", "", t_cand, flags=re.I).strip()
+        elif soup.title and soup.title.string and "error page" not in soup.title.string.lower():
+            t_cand = re.sub(r"\s*\|\s*Blinkit.*$", "", soup.title.string.strip(), flags=re.I).strip()
+            if t_cand and len(t_cand) > 3:
+                title = t_cand
+
+    if not img_url:
+        og_i = soup.find("meta", property="og:image")
+        if og_i and og_i.get("content"):
+            img_url = og_i["content"].strip()
+
+    if price is None:
+        m_pr = re.search(r'"(?:price|selling_price|offer_price)"\s*:\s*(\d+(?:\.\d+)?)', raw_html)
+        if m_pr:
+            try:
+                p_val = float(m_pr.group(1))
+                if p_val > 0:
+                    price = p_val
+            except ValueError:
+                pass
+
+    if re.search(r'"(?:is_sold_out|out_of_stock)"\s*:\s*true', raw_html, re.I) or re.search(r'"inventory"\s*:\s*0\b', raw_html):
+        in_stock = False
+
+    if not title or (in_stock and (not price or price <= 0)):
+        return None
+
+    return {
+        "platform": "Blinkit",
+        "platform_badge": "🟡 Blinkit",
+        "item_id": item_id,
+        "title": title,
+        "price": round(float(price or 0.0), 2),
+        "currency": "₹",
+        "url": url,
+        "image_url": img_url,
+        "pincode": str(pincode or "110001"),
+        "in_stock": in_stock,
+        "offers": [],
+    }
+
+
+def fetch_blinkit_product(url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch live Blinkit product details for the specified delivery pincode."""
+    clean_target = clean_url_from_text(url)
+    item_id = extract_blinkit_id(clean_target)
+    lat, lon = _pincode_to_lat_lng(pincode)
+    hdrs = {
+        **HEADERS,
+        "lat": str(lat),
+        "lon": str(lon),
+    }
+    return _fetch_qcom_with_fallback([clean_target], hdrs, None, parse_blinkit_html, item_id, clean_target, pincode=pincode)
+
+
+def extract_zepto_id(url: str) -> str:
+    """Extract product variant ID (pvid) from Zepto URL."""
+    m = re.search(r"/(?:pvid|prid)/([A-Za-z0-9-]+)", url)
+    if m:
+        return m.group(1)
+    import hashlib
+    return "ZEP_" + hashlib.md5(url.encode("utf-8")).hexdigest()[:10].upper()
+
+
+def parse_zepto_html(raw_html: str, item_id: str, url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Parse Zepto HTML / Next.js JSON / LD+JSON into product dict; reject AWS WAF shells."""
+    if not raw_html or len(raw_html) < 50:
+        return None
+    low = raw_html.lower()
+    if "awswaf" in low or ("challenge" in low and "schema.org" not in low and "__next_data__" not in low):
+        return None
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    ld = _extract_ld_product_fields(soup)
+    title = ld.get("title")
+    price = ld.get("price")
+    img_url = ld.get("image_url")
+    in_stock = ld.get("in_stock", True)
+
+    if not title:
+        og_t = soup.find("meta", property="og:title")
+        if og_t and og_t.get("content"):
+            title = re.sub(r"\s*\|\s*Zepto.*$", "", _html.unescape(og_t["content"].strip()), flags=re.I).strip()
+
+    if not img_url:
+        og_i = soup.find("meta", property="og:image")
+        if og_i and og_i.get("content"):
+            img_url = og_i["content"].strip()
+
+    if price is None:
+        m_sp = re.search(r'"(?:discountedSellingPrice|sellingPrice)"\s*:\s*(\d+(?:\.\d+)?)', raw_html)
+        m_mrp = re.search(r'"mrp"\s*:\s*(\d+(?:\.\d+)?)', raw_html)
+        if m_sp:
+            try:
+                sp_val = float(m_sp.group(1))
+                mrp_val = float(m_mrp.group(1)) if m_mrp else 0.0
+                # Zepto API/Next payloads express prices in paise when mrp is present >= 1000
+                if mrp_val >= 1000 and sp_val >= 100:
+                    sp_val = round(sp_val / 100.0, 2)
+                if sp_val > 0:
+                    price = sp_val
+            except ValueError:
+                pass
+
+    if (
+        re.search(r'"(?:outOfStock|isOutOfStock)"\s*:\s*true', raw_html, re.I)
+        or re.search(r'"availableQuantity"\s*:\s*0\b', raw_html)
+    ):
+        in_stock = False
+
+    if not title or (in_stock and (not price or price <= 0)):
+        return None
+
+    return {
+        "platform": "Zepto",
+        "platform_badge": "🟣 Zepto",
+        "item_id": item_id,
+        "title": title,
+        "price": round(float(price or 0.0), 2),
+        "currency": "₹",
+        "url": url,
+        "image_url": img_url,
+        "pincode": str(pincode or "110001"),
+        "in_stock": in_stock,
+        "offers": [],
+    }
+
+
+def fetch_zepto_product(url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch live Zepto product details for the specified delivery pincode."""
+    clean_target = clean_url_from_text(url)
+    item_id = extract_zepto_id(clean_target)
+    return _fetch_qcom_with_fallback([clean_target], HEADERS, None, parse_zepto_html, item_id, clean_target, pincode=pincode)
+
+
+# =====================================================================
 # Unified Fetcher
 # =====================================================================
 
@@ -2295,6 +2733,9 @@ def fetch_product(url_or_text: str, pincode: Optional[str] = None, include_selle
         "Tira": fetch_tira_product,
         "Meesho": fetch_meesho_product,
         "Savana": fetch_savana_product,
+        "Swiggy": fetch_swiggy_product,
+        "Blinkit": fetch_blinkit_product,
+        "Zepto": fetch_zepto_product,
     }
 
     res: Optional[Dict[str, Any]] = None
@@ -2316,6 +2757,9 @@ def fetch_product(url_or_text: str, pincode: Optional[str] = None, include_selle
                 fetch_reliancedigital_product,
                 fetch_croma_product,
                 fetch_samsung_product,
+                fetch_swiggy_product,
+                fetch_blinkit_product,
+                fetch_zepto_product,
             ]:
                 res = fetcher(clean_target, pincode=pincode)
                 if res:
