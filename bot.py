@@ -785,7 +785,7 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             arg_clean.startswith(("http://", "https://"))
             or product_service.detect_platform(arg_clean) != "Unknown"
         ):
-            url = arg_clean
+            url = product_service.clean_url_from_text(arg_clean)
         else:
             try:
                 val = clean_price_input(arg_clean)
@@ -1924,7 +1924,7 @@ async def send_alert_safely(
     return ok
 
 
-APIFY_PLATFORMS = {"Blinkit", "Zepto"}
+APIFY_PLATFORMS = {"Blinkit", "Zepto", "Swiggy"}
 
 
 def _is_due_for_apify_check(item: Dict[str, Any], interval_sec: int) -> bool:
@@ -2027,6 +2027,8 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 try:
                     if plat_key == "Blinkit":
                         batch_map = await run_blocking(product_service.fetch_blinkit_batch_via_apify, batch_items, pin_key)
+                    elif plat_key == "Swiggy":
+                        batch_map = await run_blocking(product_service.fetch_swiggy_batch_via_apify, batch_items, pin_key)
                     else:
                         batch_map = await run_blocking(product_service.fetch_zepto_batch_via_apify, batch_items, pin_key)
                     for it in batch_items:

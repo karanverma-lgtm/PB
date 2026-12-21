@@ -2525,8 +2525,102 @@ def parse_swiggy_html(raw_html: str, item_id: str, url: str, pincode: Optional[s
     }
 
 
+def _build_swiggy_product_from_row(row: Dict[str, Any], fallback_item_id: str, fallback_url: str, pincode: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Convert a quickcommerceapi~swiggy-instamart-item-scraper dataset row into standard product dict."""
+    if not isinstance(row, dict) or row.get("status") == "error":
+        return None
+    title = str(row.get("name") or "").strip()
+    if not title:
+        return None
+    price_val = float(row.get("price") or row.get("mrp") or 0.0)
+    in_stock = bool(row.get("available", False))
+    img_url = row.get("imageUrl") or None
+    item_id = str(row.get("productId") or fallback_item_id)
+    canon_url = (
+        f"https://www.swiggy.com/stores/instamart/item/{item_id}"
+        if item_id and not item_id.startswith("SWG_")
+        else (row.get("url") or fallback_url)
+    )
+    offers: List[str] = []
+    dp = row.get("discountPercent")
+    try:
+        if dp and float(dp) > 0:
+            offers.append(f"Instamart Discount: {round(float(dp), 1):g}% OFF")
+    except (TypeError, ValueError):
+        pass
+
+    return {
+        "platform": "Swiggy",
+        "platform_badge": "🟠 Swiggy Instamart",
+        "item_id": item_id,
+        "title": title,
+        "price": round(price_val, 2),
+        "currency": "₹",
+        "url": canon_url,
+        "image_url": img_url,
+        "pincode": str(pincode or row.get("pincode") or "110001"),
+        "in_stock": in_stock,
+        "offers": _dedupe_offers(offers),
+    }
+
+
+def fetch_swiggy_batch_via_apify(items: List[Dict[str, str]], pincode: str) -> Dict[str, Dict[str, Any]]:
+    """Batch multiple Swiggy Instamart item IDs for a single PIN into 1 Apify run."""
+    if not items or not _get_apify_token():
+        return {}
+    pin = re.sub(r"\D", "", str(pincode or "110001"))[:6] or "110001"
+    lat, lng = _pincode_to_lat_lng(pin)
+    item_ids = []
+    for it in items:
+        iid = str(it.get("item_id") or "")
+        if not iid or iid.startswith("SWG_"):
+            iid = extract_swiggy_id(it.get("url") or "")
+        if iid and not iid.startswith("SWG_"):
+            item_ids.append(iid)
+    if not item_ids:
+        return {}
+
+    rows = _run_apify_actor_sync(
+        "quickcommerceapi~swiggy-instamart-item-scraper",
+        {"itemIds": item_ids, "latitude": lat, "longitude": lng, "pincode": pin},
+        timeout_sec=75,
+    )
+    if not rows:
+        return {}
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for it in items:
+        iid = str(it.get("item_id") or "")
+        matched = next(
+            (r for r in rows if str(r.get("productId") or "") == iid),
+            rows[0] if len(items) == 1 and rows else None,
+        )
+        if matched:
+            built = _build_swiggy_product_from_row(matched, iid, it.get("url") or "", pin)
+            if built:
+                results[iid] = built
+    return results
+
+
+def _fetch_swiggy_via_apify(url: str, item_id: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch Swiggy Instamart item details via quickcommerceapi~swiggy-instamart-item-scraper Apify actor."""
+    if not item_id or item_id.startswith("SWG_"):
+        return None
+    pin = re.sub(r"\D", "", str(pincode or "110001"))[:6] or "110001"
+    lat, lng = _pincode_to_lat_lng(pin)
+    rows = _run_apify_actor_sync(
+        "quickcommerceapi~swiggy-instamart-item-scraper",
+        {"itemIds": [item_id], "latitude": lat, "longitude": lng, "pincode": pin},
+        timeout_sec=65,
+    )
+    if not rows:
+        return None
+    row = next((r for r in rows if str(r.get("productId") or "") == str(item_id)), rows[0])
+    return _build_swiggy_product_from_row(row, item_id, url, pin)
+
+
 def fetch_swiggy_product(url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Fetch live Swiggy Instamart product details for the specified delivery pincode."""
+    """Fetch live Swiggy Instamart product details: free direct SSR first, Apify fallback if WAF-blocked."""
     clean_target = clean_url_from_text(url)
     item_id = extract_swiggy_id(clean_target)
     stores_url = (
@@ -2544,6 +2638,32 @@ def fetch_swiggy_product(url: str, pincode: Optional[str] = None) -> Optional[Di
         "userLocation": urllib.parse.quote(json.dumps({"lat": lat, "lng": lng, "address": f"India {pincode or '110001'}"})),
     }
     targets = [stores_url] if stores_url == clean_target else [stores_url, clean_target]
+
+    # 1. Free direct HTTP SSR attempt (works directly from Indian IPs)
+    for t_url in targets:
+        try:
+            r = requests.get(
+                t_url,
+                impersonate="chrome124",
+                headers=hdrs,
+                cookies=cookies,
+                allow_redirects=True,
+                timeout=15,
+            )
+            if r.status_code == 200 and r.text:
+                parsed = parse_swiggy_html(r.text, item_id, stores_url, pincode=pincode)
+                if parsed:
+                    return parsed
+        except Exception as exc:
+            logger.debug(f"Swiggy direct SSR failed on {t_url[:60]}: {exc}")
+
+    # 2. Apify India-residential fallback when datacenter IPs hit Swiggy AWS WAF (HTTP 202)
+    if _get_apify_token():
+        apify_res = _fetch_swiggy_via_apify(stores_url, item_id, pincode=pincode)
+        if apify_res:
+            return apify_res
+
+    # 3. Last-resort Webshare proxy / Camoufox fallback
     return _fetch_qcom_with_fallback(targets, hdrs, cookies, parse_swiggy_html, item_id, stores_url, pincode=pincode)
 
 
