@@ -61,13 +61,28 @@ _PROXY_LOCK = threading.Lock()
 _PROXY_CACHE: List[str] = []
 _PROXY_CACHE_TS: float = 0.0
 _PROXY_CACHE_TTL: float = 3600.0  # Refresh Webshare list every 1 hour
+_PROXY_EXHAUSTED_UNTIL: float = 0.0
+
+
+def mark_proxies_exhausted(cooldown_sec: int = 3600) -> None:
+    """Temporarily disable configured proxy pool after HTTP 402 / bandwidth exhaustion."""
+    global _PROXY_EXHAUSTED_UNTIL, _PROXY_CACHE
+    with _PROXY_LOCK:
+        if time.time() >= _PROXY_EXHAUSTED_UNTIL:
+            logger.warning("Proxy bandwidth exhausted (HTTP 402 / 0 GB remaining). Falling back to direct connections.")
+        _PROXY_EXHAUSTED_UNTIL = time.time() + max(60, int(cooldown_sec))
+        _PROXY_CACHE = []
 
 
 def _get_proxy_pool(force_refresh: bool = False) -> List[str]:
     """Return list of configured proxy URLs (rotating gateway first, then individual proxies)."""
-    global _PROXY_CACHE, _PROXY_CACHE_TS
+    global _PROXY_CACHE, _PROXY_CACHE_TS, _PROXY_EXHAUSTED_UNTIL
     now = time.time()
+    if now < _PROXY_EXHAUSTED_UNTIL:
+        return []
     with _PROXY_LOCK:
+        if now < _PROXY_EXHAUSTED_UNTIL:
+            return []
         if not force_refresh and _PROXY_CACHE and (now - _PROXY_CACHE_TS) < _PROXY_CACHE_TTL:
             return list(_PROXY_CACHE)
 
@@ -93,6 +108,18 @@ def _get_proxy_pool(force_refresh: bool = False) -> List[str]:
             _PROXY_CACHE = [token_or_url]
             _PROXY_CACHE_TS = now
             return list(_PROXY_CACHE)
+
+        # Skip Webshare pool when free/plan bandwidth quota is exhausted
+        try:
+            ws_stats = get_webshare_usage_stats(force_refresh=force_refresh)
+            if ws_stats.get("configured") and ws_stats.get("ok") and float(ws_stats.get("bandwidth_remaining_gb") or 0.0) <= 0.001:
+                logger.warning("Webshare quota exhausted (0.0 GB remaining). Skipping Webshare proxies and routing direct.")
+                _PROXY_EXHAUSTED_UNTIL = now + 3600.0
+                _PROXY_CACHE = []
+                _PROXY_CACHE_TS = now
+                return []
+        except Exception:
+            pass
 
         # Treat as Webshare API v2 Token
         pool: List[str] = []
@@ -174,27 +201,45 @@ def fetch_page_with_camoufox(url: str, timeout_ms: int = 25000, pincode: Optiona
 
     try:
         logger.info(f"🦊 Invoking Camoufox stealth browser for {url[:60]}...")
-        cam_kwargs: Dict[str, Any] = {"headless": True, "humanize": True}
+
+        def _try_camoufox(proxy_cfg: Optional[Dict[str, str]]) -> Optional[str]:
+            cam_kwargs: Dict[str, Any] = {"headless": True, "humanize": True}
+            if proxy_cfg:
+                cam_kwargs["proxy"] = proxy_cfg
+            with Camoufox(**cam_kwargs) as browser:
+                page = browser.new_page()
+                if pincode:
+                    pin = str(pincode).strip()
+                    try:
+                        page.set_extra_http_headers({
+                            "Cookie": f"pincode={pin}; delivery_pincode={pin}; pin={pin}; _pincode={pin}"
+                        })
+                    except Exception:
+                        pass
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                page.wait_for_timeout(2000)
+                rendered = page.content()
+                if rendered and len(rendered) > 500:
+                    return rendered
+            return None
+
         cam_proxy = get_camoufox_proxy(0)
-        if cam_proxy:
-            cam_kwargs["proxy"] = cam_proxy
-        with Camoufox(**cam_kwargs) as browser:
-            page = browser.new_page()
-            if pincode:
-                pin = str(pincode).strip()
+        try:
+            res_html = _try_camoufox(cam_proxy)
+            if res_html:
+                return res_html
+        except Exception as e:
+            err_s = str(e)
+            if "402" in err_s or "Payment Required" in err_s:
+                mark_proxies_exhausted()
+            logger.debug(f"Camoufox stealth fetch failed (proxy={bool(cam_proxy)}) for {url[:60]}: {e}")
+            if cam_proxy:
                 try:
-                    page.set_extra_http_headers({
-                        "Cookie": f"pincode={pin}; delivery_pincode={pin}; pin={pin}; _pincode={pin}"
-                    })
-                except Exception:
-                    pass
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-            page.wait_for_timeout(2000)
-            rendered = page.content()
-            if rendered and len(rendered) > 500:
-                return rendered
-    except Exception as e:
-        logger.debug(f"Camoufox stealth fetch failed for {url[:60]}: {e}")
+                    res_direct = _try_camoufox(None)
+                    if res_direct:
+                        return res_direct
+                except Exception as e2:
+                    logger.debug(f"Camoufox direct retry failed for {url[:60]}: {e2}")
     finally:
         _CAMOUFOX_LOCK.release()
     return None
@@ -254,7 +299,7 @@ def detect_platform(url_or_text: str) -> str:
         return "JioMart"
     if "samsung.com" in text:
         return "Samsung"
-    if "flipkart.com" in text or "dl.flipkart.com" in text:
+    if "flipkart.com" in text or "dl.flipkart.com" in text or any(d in text for d in ("fkrt.co", "fkrt.it", "fkrt.in", "fkrt.cc")):
         return "Flipkart"
     if "myntra.com" in text:
         return "Myntra"
@@ -566,6 +611,8 @@ def resolve_amazon_short_url(target: str) -> str:
             if loc:
                 return loc
         except Exception as e:
+            if "402" in str(e) or "Payment Required" in str(e):
+                mark_proxies_exhausted()
             logger.debug(f"curl_cffi short url check failed (proxy={bool(px)}): {e}")
 
     # Method 2: Standard urllib redirect handler (avoids page download / anti-bot gates)
@@ -922,6 +969,7 @@ def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Opt
         pool = _get_proxy_pool()
         session_configs: List[tuple] = [
             (None, "chrome124", None),
+            (None, "edge101", None),
             (None, "safari17_0", None),
         ]
         if pool:
@@ -933,6 +981,8 @@ def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Opt
                 session_configs.append((get_proxy_dict(2), "chrome120", None))
 
         for px, imp, hdrs in session_configs:
+            if px and time.time() < _PROXY_EXHAUSTED_UNTIL:
+                continue
             try:
                 sess = requests.Session(impersonate=imp, proxies=px)
                 # Warm up session cookies to avoid cold-hit Amazon bot/CAPTCHA gates
@@ -965,6 +1015,8 @@ def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Opt
                     elif r.status_code in [429, 503]:
                         time.sleep(0.8)
             except Exception as req_err:
+                if "402" in str(req_err) or "Payment Required" in str(req_err):
+                    mark_proxies_exhausted()
                 logger.debug(f"Amazon session attempt failed ({imp}, proxy={bool(px)}): {req_err}")
                 time.sleep(0.4)
 
@@ -997,14 +1049,19 @@ def resolve_flipkart_url(target: str) -> tuple:
     clean = clean_url_from_text(target)
     ctx_price = None
 
-    if "dl.flipkart.com" in clean or "/s/" in clean:
-        try:
-            r = requests.get(clean, impersonate="chrome120", allow_redirects=False, timeout=10)
-            loc = r.headers.get("Location") or r.headers.get("location")
-            if loc:
-                clean = loc
-        except Exception as e:
-            logger.debug(f"Flipkart redirect resolve failed: {e}")
+    if any(k in clean.lower() for k in ("dl.flipkart.com", "/s/", "fkrt.co", "fkrt.it", "fkrt.in", "fkrt.cc")):
+        for _ in range(2):
+            try:
+                r = requests.get(clean, impersonate="chrome120", allow_redirects=False, timeout=10)
+                loc = r.headers.get("Location") or r.headers.get("location")
+                if not loc:
+                    break
+                clean = urllib.parse.urljoin(clean, loc)
+                if "flipkart.com/dl" not in clean.lower() and "fkrt." not in clean.lower() and "/s/" not in clean.lower():
+                    break
+            except Exception as e:
+                logger.debug(f"Flipkart redirect resolve failed: {e}")
+                break
 
     # Unwrap malformed nested Flipkart URLs in Location headers (e.g. dl.flipkart.com/dlhttp://m.flipkart.com/...)
     scheme_match = re.match(r"^https?://", clean, re.IGNORECASE)
@@ -2195,6 +2252,8 @@ def parse_savana_pre_data(raw_html: str) -> Optional[Dict[str, Any]]:
 def fetch_savana_product(url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Fetch live product details from Savana (savana.com / sharein.savana.com)."""
     clean_target = clean_url_from_text(url)
+    if "savana.com" not in clean_target.lower():
+        return None
     item_id = extract_savana_id(clean_target)
 
     # Resolve direct web canonical details URL
@@ -2263,18 +2322,15 @@ def fetch_savana_product(url: str, pincode: Optional[str] = None) -> Optional[Di
         except Exception as e:
             logger.debug(f"Savana Camoufox fallback error: {e}")
 
-    if not title:
-        title = f"Savana Product #{item_id}"
-
-    if price is None:
-        price = 0.0
+    if not title or (in_stock and (price is None or price <= 0)):
+        return None
 
     return {
         "platform": "Savana",
         "platform_badge": "👗 Savana",
         "item_id": item_id,
         "title": title,
-        "price": round(price, 2),
+        "price": round(float(price or 0.0), 2),
         "currency": "₹",
         "url": clean_target,
         "image_url": img_url,
@@ -2416,6 +2472,8 @@ def _fetch_qcom_with_fallback(
 
     for target_url in target_urls:
         for px in attempts:
+            if px and time.time() < _PROXY_EXHAUSTED_UNTIL:
+                continue
             try:
                 r = requests.get(
                     target_url,
@@ -2431,6 +2489,8 @@ def _fetch_qcom_with_fallback(
                     if parsed:
                         return parsed
             except Exception as exc:
+                if "402" in str(exc) or "Payment Required" in str(exc):
+                    mark_proxies_exhausted()
                 logger.debug(f"Q-Com HTTP fetch failed on {target_url[:60]}: {exc}")
 
     if CAMOUFOX_AVAILABLE:
