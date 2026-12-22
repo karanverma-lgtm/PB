@@ -62,27 +62,74 @@ _PROXY_CACHE: List[str] = []
 _PROXY_CACHE_TS: float = 0.0
 _PROXY_CACHE_TTL: float = 3600.0  # Refresh Webshare list every 1 hour
 _PROXY_EXHAUSTED_UNTIL: float = 0.0
+_PROXMINT_CACHE: List[str] = []
+_PROXMINT_CACHE_TS: float = 0.0
+_PROXMINT_CACHE_TTL: float = 900.0  # Refresh ProxMint Indian free proxies every 15 minutes
+
+
+def _fetch_proxmint_in_proxies(min_score: int = 70, min_uptime: int = 80, limit: int = 8) -> List[str]:
+    """Fetch high-score Indian HTTP proxies from ProxMint as a free fallback (cached 15 min)."""
+    global _PROXMINT_CACHE, _PROXMINT_CACHE_TS
+    if os.getenv("ENABLE_PROXMINT_FALLBACK", "1").strip() in ("0", "false", "False", "no"):
+        return []
+    now = time.time()
+    if _PROXMINT_CACHE and (now - _PROXMINT_CACHE_TS) < _PROXMINT_CACHE_TTL:
+        return list(_PROXMINT_CACHE)
+
+    out: List[str] = []
+    try:
+        r = requests.get(
+            "https://proxmint.com/api/free-proxies?country=in&protocol=http&format=json",
+            timeout=10,
+        )
+        if r.status_code == 200:
+            rows = (r.json() or {}).get("rows") or []
+            filtered = [
+                row for row in rows
+                if isinstance(row, dict)
+                and row.get("ip")
+                and row.get("port")
+                and int(row.get("score") or 0) >= min_score
+                and int(row.get("uptimePct") or 0) >= min_uptime
+            ]
+            filtered.sort(
+                key=lambda row: (
+                    1 if str(row.get("anonymity") or "").lower() == "elite" else 0,
+                    int(row.get("score") or 0),
+                    int(row.get("uptimePct") or 0),
+                ),
+                reverse=True,
+            )
+            out = [f"http://{row['ip']}:{row['port']}" for row in filtered[:limit]]
+            if out:
+                logger.info(f"Loaded {len(out)} ProxMint Indian fallback proxy endpoint(s) (score>={min_score}).")
+    except Exception as exc:
+        logger.debug(f"ProxMint fallback fetch failed: {exc}")
+
+    _PROXMINT_CACHE = out
+    _PROXMINT_CACHE_TS = now
+    return list(out)
 
 
 def mark_proxies_exhausted(cooldown_sec: int = 3600) -> None:
-    """Temporarily disable configured proxy pool after HTTP 402 / bandwidth exhaustion."""
+    """Temporarily disable configured Webshare proxy pool after HTTP 402 / bandwidth exhaustion."""
     global _PROXY_EXHAUSTED_UNTIL, _PROXY_CACHE
     with _PROXY_LOCK:
         if time.time() >= _PROXY_EXHAUSTED_UNTIL:
-            logger.warning("Proxy bandwidth exhausted (HTTP 402 / 0 GB remaining). Falling back to direct connections.")
+            logger.warning("Webshare proxy bandwidth exhausted (HTTP 402 / 0 GB remaining). Switching to ProxMint/direct fallback.")
         _PROXY_EXHAUSTED_UNTIL = time.time() + max(60, int(cooldown_sec))
         _PROXY_CACHE = []
 
 
 def _get_proxy_pool(force_refresh: bool = False) -> List[str]:
-    """Return list of configured proxy URLs (rotating gateway first, then individual proxies)."""
+    """Return list of configured proxy URLs (Webshare/PROXY_URL if available, else ProxMint IN fallback)."""
     global _PROXY_CACHE, _PROXY_CACHE_TS, _PROXY_EXHAUSTED_UNTIL
     now = time.time()
     if now < _PROXY_EXHAUSTED_UNTIL:
-        return []
+        return _fetch_proxmint_in_proxies()
     with _PROXY_LOCK:
         if now < _PROXY_EXHAUSTED_UNTIL:
-            return []
+            return _fetch_proxmint_in_proxies()
         if not force_refresh and _PROXY_CACHE and (now - _PROXY_CACHE_TS) < _PROXY_CACHE_TTL:
             return list(_PROXY_CACHE)
 
@@ -102,7 +149,7 @@ def _get_proxy_pool(force_refresh: bool = False) -> List[str]:
         if not token_or_url:
             _PROXY_CACHE = []
             _PROXY_CACHE_TS = now
-            return []
+            return _fetch_proxmint_in_proxies()
 
         if token_or_url.startswith(("http://", "https://", "socks4://", "socks5://")):
             _PROXY_CACHE = [token_or_url]
@@ -113,11 +160,11 @@ def _get_proxy_pool(force_refresh: bool = False) -> List[str]:
         try:
             ws_stats = get_webshare_usage_stats(force_refresh=force_refresh)
             if ws_stats.get("configured") and ws_stats.get("ok") and float(ws_stats.get("bandwidth_remaining_gb") or 0.0) <= 0.001:
-                logger.warning("Webshare quota exhausted (0.0 GB remaining). Skipping Webshare proxies and routing direct.")
+                logger.warning("Webshare quota exhausted (0.0 GB remaining). Switching to ProxMint Indian proxy fallback.")
                 _PROXY_EXHAUSTED_UNTIL = now + 3600.0
                 _PROXY_CACHE = []
                 _PROXY_CACHE_TS = now
-                return []
+                return _fetch_proxmint_in_proxies()
         except Exception:
             pass
 
@@ -158,9 +205,12 @@ def _get_proxy_pool(force_refresh: bool = False) -> List[str]:
 
         if pool:
             logger.info(f"Loaded {len(pool)} Webshare proxy endpoint(s) (rotating + direct pool).")
-        _PROXY_CACHE = pool
+            _PROXY_CACHE = pool
+            _PROXY_CACHE_TS = now
+            return list(_PROXY_CACHE)
+        _PROXY_CACHE = []
         _PROXY_CACHE_TS = now
-        return list(_PROXY_CACHE)
+        return _fetch_proxmint_in_proxies()
 
 
 def get_proxy_dict(index: int = 0) -> Optional[Dict[str, str]]:
@@ -173,11 +223,15 @@ def get_proxy_dict(index: int = 0) -> Optional[Dict[str, str]]:
 
 
 def get_camoufox_proxy(index: int = 0) -> Optional[Dict[str, str]]:
-    """Return Playwright/Camoufox proxy config dict from configured Webshare/PROXY_URL pool."""
+    """Return Playwright/Camoufox proxy config dict from paid/dedicated pool (skip free public proxies)."""
+    if time.time() < _PROXY_EXHAUSTED_UNTIL:
+        return None
     pool = _get_proxy_pool()
     if not pool:
         return None
     raw = pool[index % len(pool)]
+    if "@" not in raw and not os.getenv("PROXY_URL"):
+        return None
     parsed = urllib.parse.urlparse(raw)
     if not parsed.hostname or not parsed.port:
         return None
@@ -981,7 +1035,7 @@ def fetch_amazon_product(url_or_asin: str, pincode: Optional[str] = None) -> Opt
                 session_configs.append((get_proxy_dict(2), "chrome120", None))
 
         for px, imp, hdrs in session_configs:
-            if px and time.time() < _PROXY_EXHAUSTED_UNTIL:
+            if px and "@" in str(px.get("http", "")) and time.time() < _PROXY_EXHAUSTED_UNTIL:
                 continue
             try:
                 sess = requests.Session(impersonate=imp, proxies=px)
@@ -2472,7 +2526,7 @@ def _fetch_qcom_with_fallback(
 
     for target_url in target_urls:
         for px in attempts:
-            if px and time.time() < _PROXY_EXHAUSTED_UNTIL:
+            if px and "@" in str(px.get("http", "")) and time.time() < _PROXY_EXHAUSTED_UNTIL:
                 continue
             try:
                 r = requests.get(
