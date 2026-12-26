@@ -1150,9 +1150,9 @@ def log_alert(
         pass
 
 
-def has_recent_offer_alert(product_id: int, hours: int = 24) -> bool:
-    """Return True if an offer_change alert was already sent for this product within the last `hours` hours."""
-    if not product_id or hours <= 0:
+def has_recent_alert(product_id: int, alert_type: str, hours: int = 6) -> bool:
+    """Return True if a sent alert of `alert_type` was already logged for `product_id` within `hours` hours."""
+    if not product_id or hours <= 0 or not alert_type:
         return False
     try:
         window = f"-{int(hours)} hours"
@@ -1163,16 +1163,21 @@ def has_recent_offer_alert(product_id: int, hours: int = 24) -> bool:
                 SELECT 1
                 FROM alert_logs
                 WHERE product_id = ?
-                  AND alert_type = 'offer_change'
+                  AND alert_type = ?
                   AND delivery_status = 'sent'
                   AND created_at >= datetime('now', ?)
                 LIMIT 1
                 """,
-                (int(product_id), window),
+                (int(product_id), str(alert_type), window),
             )
             return cursor.fetchone() is not None
     except Exception:
         return False
+
+
+def has_recent_offer_alert(product_id: int, hours: int = 24) -> bool:
+    """Return True if an offer_change alert was already sent for this product within the last `hours` hours."""
+    return has_recent_alert(product_id, "offer_change", hours=hours)
 
 
 def get_alert_logs(limit: int = 200, alert_type: str = "all") -> List[Dict[str, Any]]:

@@ -384,7 +384,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="text-sm font-semibold text-slate-200">Complete Notification Delivery Log</div>
         <select id="alert-type-filter" onchange="loadAlerts()" class="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white">
           <option value="all">All Alert Types</option>
-          <option value="price_drop">Price Drop</option>
+          <option value="price_drop">Price Drop (Target Hit)</option>
+          <option value="rate_drop">Rate Drop (Above Target)</option>
           <option value="restock">Back in Stock</option>
           <option value="out_of_stock">Out of Stock</option>
           <option value="offer_change">Offer / Deal</option>

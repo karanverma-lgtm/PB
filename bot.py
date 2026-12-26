@@ -47,6 +47,14 @@ CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 900))
 RESTOCK_ONLY_TARGET = 999999999.0
 DEFAULT_PRODUCT_PINCODES = ("121002", "125103", "127021")
 OFFER_ALERT_COOLDOWN_HOURS = int(os.getenv("OFFER_ALERT_COOLDOWN_HOURS", 24))
+OOS_CONFIRM_CHECKS = int(os.getenv("OOS_CONFIRM_CHECKS", 2))
+MULTIPIN_CONFIRM_CHECKS = int(os.getenv("MULTIPIN_CONFIRM_CHECKS", 2))
+PRICE_DROP_ALERT_MIN_INR = float(os.getenv("PRICE_DROP_ALERT_MIN_INR", 500.0))
+PRICE_DROP_ALERT_MIN_PCT = float(os.getenv("PRICE_DROP_ALERT_MIN_PCT", 3.0))
+RATE_DROP_COOLDOWN_HOURS = int(os.getenv("RATE_DROP_COOLDOWN_HOURS", 6))
+
+_PENDING_OOS_STRIKES: Dict[int, int] = {}
+_PENDING_MULTIPIN_STATE: Dict[int, tuple] = {}
 
 # Setup Logging
 logging.basicConfig(
@@ -1927,6 +1935,80 @@ async def send_alert_safely(
 APIFY_PLATFORMS = {"Blinkit", "Zepto", "Swiggy"}
 
 
+def _confirm_multipin_transition(product_id: int, prev_status: dict, curr_status: dict) -> bool:
+    """Require consecutive identical Multi-PIN availability transitions to prevent single-check proxy flaps."""
+    if curr_status == prev_status:
+        _PENDING_MULTIPIN_STATE.pop(product_id, None)
+        return False
+    if not prev_status or MULTIPIN_CONFIRM_CHECKS <= 1:
+        _PENDING_MULTIPIN_STATE.pop(product_id, None)
+        return True
+    snap = tuple(sorted((str(k), bool(v)) for k, v in curr_status.items()))
+    prev_snap, count = _PENDING_MULTIPIN_STATE.get(product_id, (None, 0))
+    new_count = (count + 1) if snap == prev_snap else 1
+    _PENDING_MULTIPIN_STATE[product_id] = (snap, new_count)
+    if new_count >= MULTIPIN_CONFIRM_CHECKS:
+        _PENDING_MULTIPIN_STATE.pop(product_id, None)
+        return True
+    return False
+
+
+def _should_send_rate_drop_alert(product_id: int, prev_price: float, new_price: float, target_price: float) -> tuple:
+    """Return (True, drop_amt, drop_pct) for meaningful drops above target price (subject to cooldown)."""
+    if prev_price <= 0 or new_price <= 0 or prev_price <= new_price:
+        return (False, 0.0, 0.0)
+    if not is_restock_only(target_price) and new_price <= target_price:
+        return (False, 0.0, 0.0)
+    drop_amt = prev_price - new_price
+    drop_pct = (drop_amt / prev_price) * 100.0
+    if drop_amt < PRICE_DROP_ALERT_MIN_INR and drop_pct < PRICE_DROP_ALERT_MIN_PCT:
+        return (False, 0.0, 0.0)
+    if database.has_recent_alert(product_id, "rate_drop", hours=RATE_DROP_COOLDOWN_HOURS):
+        return (False, 0.0, 0.0)
+    return (True, drop_amt, drop_pct)
+
+
+def _build_rate_drop_message(
+    badge_escaped: str,
+    title_escaped: str,
+    currency: str,
+    prev_price: float,
+    new_price: float,
+    target_price: float,
+    pin_display: str,
+    offers_block: str,
+    platform: str,
+    prod_url: str,
+    product_id: int,
+    drop_amt: float,
+    drop_pct: float,
+) -> tuple:
+    """Build Telegram HTML alert + keyboard for meaningful price drops still above target."""
+    target_line = (
+        "🎯 <b>Alert Type:</b> <code>Back-in-Stock + Rate Drop</code>"
+        if is_restock_only(target_price)
+        else f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>"
+    )
+    text = (
+        f"📉🔥 <b>{badge_escaped} PRICE DROP ALERT!</b> 🔥📉\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"📦 <b>{title_escaped}...</b>\n\n"
+        f"💵 <b>Previous Price:</b> <code>{currency}{prev_price:,.2f}</code>\n"
+        f"🔥 <b>New Live Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
+        f"💰 <b>Dropped By:</b> <code>{currency}{drop_amt:,.2f} ({drop_pct:.1f}% OFF)</code>\n"
+        f"{target_line}\n"
+        f"📍 <b>Delivery PIN:</b> <code>{pin_display}</code>\n"
+        f"{offers_block}"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"⚡ Tracking remains active until your target price is reached."
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🛒 Buy Now on {platform}", url=prod_url)],
+        [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")],
+    ])
+    return text, kb
+
+
 def _is_due_for_apify_check(item: Dict[str, Any], interval_sec: int) -> bool:
     """Return True if an Apify-backed item (Blinkit/Zepto) is due for polling under its separate interval."""
     last_raw = item.get("last_checked_at")
@@ -2084,7 +2166,9 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             any_in_stock = any(curr_pin_status.values())
             new_price = summary["best_price"]
 
-            if curr_pin_status != prev_pin_status:
+            if curr_pin_status == prev_pin_status:
+                _PENDING_MULTIPIN_STATE.pop(product_id, None)
+            elif _confirm_multipin_transition(product_id, prev_pin_status, curr_pin_status):
                 database.update_product_pincode_status(product_id, curr_pin_status)
                 database.update_product_stock_status(
                     product_id,
@@ -2155,32 +2239,47 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     alert_type="price_drop", product_id=product_id, platform=platform, title=title,
                 )
                 await asyncio.sleep(0.5)
-            elif offers_changed:
-                database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
-                offer_lines = "\n".join(f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers)
-                offer_kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
-                    [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
-                    [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")],
-                ])
-                offer_text = (
-                    f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
-                    f"━━━━━━━━━━━━━━━━━━━\n"
-                    f"📦 <b>{title_escaped}...</b>\n\n"
-                    f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
-                    f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
-                    f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
-                    f"📍 <b>In Stock at PIN(s):</b> <code>{pins_display}</code>\n\n"
-                    f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
-                    f"{offer_lines}\n"
-                    f"━━━━━━━━━━━━━━━━━━━\n"
-                    f"🔥 Check out the deal before the offer expires!"
-                )
-                await send_alert_safely(
-                    context, chat_id, user_id, offer_text, image_url, offer_kb,
-                    alert_type="offer_change", product_id=product_id, platform=platform, title=title,
-                )
-                await asyncio.sleep(0.5)
+            else:
+                prev_known = float(item.get("current_price") or item.get("initial_price") or 0.0)
+                send_rd, rd_amt, rd_pct = _should_send_rate_drop_alert(product_id, prev_known, new_price, target_price)
+                if send_rd:
+                    if clean_curr_offers:
+                        database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
+                    rd_text, rd_kb = _build_rate_drop_message(
+                        badge_escaped, title_escaped, currency, prev_known, new_price, target_price,
+                        pins_display, offers_block, platform, prod_url, product_id, rd_amt, rd_pct,
+                    )
+                    await send_alert_safely(
+                        context, chat_id, user_id, rd_text, image_url, rd_kb,
+                        alert_type="rate_drop", product_id=product_id, platform=platform, title=title,
+                    )
+                    await asyncio.sleep(0.5)
+                elif offers_changed:
+                    database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
+                    offer_lines = "\n".join(f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers)
+                    offer_kb = InlineKeyboardMarkup([
+                        [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
+                        [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
+                        [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")],
+                    ])
+                    offer_text = (
+                        f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
+                        f"━━━━━━━━━━━━━━━━━━━\n"
+                        f"📦 <b>{title_escaped}...</b>\n\n"
+                        f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
+                        f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
+                        f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
+                        f"📍 <b>In Stock at PIN(s):</b> <code>{pins_display}</code>\n\n"
+                        f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
+                        f"{offer_lines}\n"
+                        f"━━━━━━━━━━━━━━━━━━━\n"
+                        f"🔥 Check out the deal before the offer expires!"
+                    )
+                    await send_alert_safely(
+                        context, chat_id, user_id, offer_text, image_url, offer_kb,
+                        alert_type="offer_change", product_id=product_id, platform=platform, title=title,
+                    )
+                    await asyncio.sleep(0.5)
             continue
 
         # ====================================================
@@ -2214,7 +2313,17 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             and not database.has_recent_offer_alert(product_id, hours=OFFER_ALERT_COOLDOWN_HOURS)
         )
 
+        if curr_stock is True:
+            _PENDING_OOS_STRIKES.pop(product_id, None)
+
         if prev_stock == 1 and curr_stock is False:
+            strikes = _PENDING_OOS_STRIKES.get(product_id, 0) + 1
+            if strikes < OOS_CONFIRM_CHECKS:
+                _PENDING_OOS_STRIKES[product_id] = strikes
+                logger.info(f"Pending OOS confirmation ({strikes}/{OOS_CONFIRM_CHECKS}) for #{product_id} on {platform}")
+                continue
+            _PENDING_OOS_STRIKES.pop(product_id, None)
+
             database.update_product_stock_status(product_id, is_in_stock=False)
             database.update_product_pincode_status(product_id, {pin: False})
             if clean_curr_offers:
@@ -2335,39 +2444,54 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             )
             await asyncio.sleep(0.5)
 
-        elif offers_changed:
-            database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
-            logger.info(f"Offer Change Triggered: #{product_id} on {platform} with {len(new_offers)} new offer(s)")
-
-            offer_lines = "\n".join(
-                f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers
-            )
-            offer_kb = [
-                [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
-                [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
-                [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
-            ]
-            offer_text = (
-                f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 <b>{title_escaped}...</b>\n\n"
-                f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
-                f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
-                f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
-                f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n\n"
-                f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
-                f"{offer_lines}\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"🔥 Check out the deal before the offer expires!"
-            )
-            await send_alert_safely(
-                context, chat_id, user_id, offer_text, image_url, InlineKeyboardMarkup(offer_kb),
-                alert_type="offer_change", product_id=product_id, platform=platform, title=title,
-            )
-            await asyncio.sleep(0.5)
-
         else:
-            logger.debug(f"Silent check #{product_id} on {platform}: {new_price} > target {target_price}")
+            prev_known = float(item.get("current_price") or item.get("initial_price") or 0.0)
+            send_rd, rd_amt, rd_pct = _should_send_rate_drop_alert(product_id, prev_known, new_price, target_price)
+            if send_rd:
+                if clean_curr_offers:
+                    database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
+                rd_text, rd_kb = _build_rate_drop_message(
+                    badge_escaped, title_escaped, currency, prev_known, new_price, target_price,
+                    pin, offers_block, platform, prod_url, product_id, rd_amt, rd_pct,
+                )
+                logger.info(f"Rate Drop Alert Triggered: #{product_id} on {platform} ({prev_known} -> {new_price})")
+                await send_alert_safely(
+                    context, chat_id, user_id, rd_text, image_url, rd_kb,
+                    alert_type="rate_drop", product_id=product_id, platform=platform, title=title,
+                )
+                await asyncio.sleep(0.5)
+            elif offers_changed:
+                database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
+                logger.info(f"Offer Change Triggered: #{product_id} on {platform} with {len(new_offers)} new offer(s)")
+
+                offer_lines = "\n".join(
+                    f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers
+                )
+                offer_kb = [
+                    [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
+                    [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
+                    [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
+                ]
+                offer_text = (
+                    f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"📦 <b>{title_escaped}...</b>\n\n"
+                    f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
+                    f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
+                    f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
+                    f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n\n"
+                    f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
+                    f"{offer_lines}\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"🔥 Check out the deal before the offer expires!"
+                )
+                await send_alert_safely(
+                    context, chat_id, user_id, offer_text, image_url, InlineKeyboardMarkup(offer_kb),
+                    alert_type="offer_change", product_id=product_id, platform=platform, title=title,
+                )
+                await asyncio.sleep(0.5)
+            else:
+                logger.debug(f"Silent check #{product_id} on {platform}: {new_price} > target {target_price}")
 
 
 # ---------------------------------------------------------

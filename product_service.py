@@ -1211,6 +1211,12 @@ def parse_flipkart_soup(soup: BeautifulSoup, url: str, pincode: Optional[str] = 
         if m:
             price = float(m.group(0).replace(",", ""))
 
+    # Primary Structured Fallback: application/ld+json Product.offers.price (immune to CSS renames)
+    if price is None:
+        ld_fields = _extract_ld_product_fields(soup)
+        if ld_fields.get("price") and float(ld_fields["price"]) > 10:
+            price = float(ld_fields["price"])
+
     # Fallback A: Search inside window.__INITIAL_STATE__
     if price is None:
         idx = str(soup).find("window.__INITIAL_STATE__")
@@ -1291,12 +1297,39 @@ def parse_flipkart_soup(soup: BeautifulSoup, url: str, pincode: Optional[str] = 
     offers = extract_flipkart_offers(soup, soup_str)
     seller, other_sellers_url = extract_flipkart_seller(soup, soup_str)
 
+    # Extract Flipkart WOW Deal effective price (e.g. "Buy at ₹67,741" with bank/EMI discount)
+    wow_deal_price: Optional[float] = None
+    if price and price > 0:
+        wow_cand: Optional[float] = None
+        m_buy_at = re.search(r"Buy\s+at\s*₹\s*([\d,]+)", soup.get_text(" ", strip=True), re.I)
+        if m_buy_at:
+            try:
+                wow_cand = float(m_buy_at.group(1).replace(",", ""))
+            except ValueError:
+                pass
+        if wow_cand is None:
+            m_wow_json = (
+                re.search(r'"wow[^"]{0,160}"(?:effectivePrice|buyAtPrice)"\s*:\s*(\d+(?:\.\d+)?)', soup_str, re.I)
+                or re.search(r'"(?:effectivePrice|buyAtPrice)"\s*:\s*(\d+(?:\.\d+)?)[^}]{0,160}wow', soup_str, re.I)
+            )
+            if m_wow_json:
+                try:
+                    wow_cand = float(m_wow_json.group(1))
+                except ValueError:
+                    pass
+        if wow_cand and (price * 0.4 <= wow_cand < price):
+            wow_deal_price = round(wow_cand, 2)
+            offers = [f"🔥 WOW Deal: Buy at ₹{wow_deal_price:,.0f} (with Bank/EMI Offer)"] + [
+                o for o in offers if not str(o).startswith("🔥 WOW Deal:")
+            ]
+
     return {
         "platform": "Flipkart",
         "platform_badge": "🛍️ Flipkart",
         "item_id": item_id,
         "title": title,
         "price": round(price, 2) if price else 0.0,
+        "wow_deal_price": wow_deal_price,
         "currency": "₹",
         "url": url,
         "image_url": img_url,
@@ -1309,18 +1342,24 @@ def parse_flipkart_soup(soup: BeautifulSoup, url: str, pincode: Optional[str] = 
 
 
 def fetch_flipkart_product(url: str, pincode: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Fetch live product details from Flipkart with Camoufox stealth escalation."""
+    """Fetch live product details from Flipkart with TLS profile rotation and Camoufox escalation."""
     clean_target, ctx_price = resolve_flipkart_url(url)
     try:
-        # 1. Primary: Fast TLS curl_cffi fetch with pincode cookies & headers
+        # 1. Primary: Fast TLS curl_cffi fetch rotating across native browser profiles
         hdrs = get_headers_for_pincode(pincode)
         hdrs["X-User-Pincode"] = str(pincode or "110001").strip()
-        res = requests.get(clean_target, impersonate="chrome120", headers=hdrs, allow_redirects=True, timeout=20)
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, "html.parser")
-            parsed = parse_flipkart_soup(soup, res.url, pincode=pincode, fallback_price=ctx_price)
-            if parsed:
-                return parsed
+        for imp in ("chrome124", "edge101", "chrome120"):
+            try:
+                res = requests.get(clean_target, impersonate=imp, headers=hdrs, allow_redirects=True, timeout=20)
+                if res.status_code == 200:
+                    soup = BeautifulSoup(res.text, "html.parser")
+                    parsed = parse_flipkart_soup(soup, res.url, pincode=pincode, fallback_price=ctx_price)
+                    if parsed:
+                        return parsed
+                elif res.status_code in (403, 429, 503):
+                    time.sleep(0.5)
+            except Exception as imp_err:
+                logger.debug(f"Flipkart fetch attempt failed ({imp}): {imp_err}")
 
         # 2. Automated Secondary Fallback: Camoufox stealth browser
         if CAMOUFOX_AVAILABLE:

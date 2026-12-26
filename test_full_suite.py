@@ -403,6 +403,8 @@ def run_tests():
 
         orig_fetch = product_service.fetch_product
         orig_get_all = database.get_all_active_products
+        orig_mp_checks = bot.MULTIPIN_CONFIRM_CHECKS
+        bot.MULTIPIN_CONFIRM_CHECKS = 1
         database.get_all_active_products = lambda: [p for p in orig_get_all() if p["id"] == e2e_pid]
         try:
             # 1. Partial Availability (SOME PINs) + Offer Change
@@ -410,7 +412,7 @@ def run_tests():
                 return {
                     "platform": "Amazon", "platform_badge": "📦 Amazon", "item_id": "B0TESTMULTI1",
                     "title": "Test Multi-PIN Phone", "url": url, "image_url": None,
-                    "price": 58000.0 if pin == "121002" else 0.0, "currency": "₹",
+                    "price": 59800.0 if pin == "121002" else 0.0, "currency": "₹",
                     "in_stock": (pin == "121002"), "offers": ["10% Instant Discount on HDFC Cards"],
                 }
             product_service.fetch_product = _mock_some
@@ -457,6 +459,7 @@ def run_tests():
             await bot.check_prices_job(fake_ctx)
             assert any("PRICE DROP TARGET REACHED" in m for m in sent_messages), f"Missing Price Drop alert: {sent_messages}"
         finally:
+            bot.MULTIPIN_CONFIRM_CHECKS = orig_mp_checks
             product_service.fetch_product = orig_fetch
             database.get_all_active_products = orig_get_all
             database.clear_user_products(test_user_id)
