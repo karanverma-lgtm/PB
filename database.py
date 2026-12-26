@@ -260,6 +260,15 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_scraper_logs_platform ON scraper_logs (platform, created_at DESC)"
         )
 
+        # Idempotent migration: fix legacy fkrt.co short links misclassified as Savana
+        try:
+            cursor.execute(
+                "UPDATE tracked_products SET platform = 'Flipkart' "
+                "WHERE platform = 'Savana' AND LOWER(url) LIKE '%fkrt.co%'"
+            )
+        except Exception:
+            pass
+
         # Seed default runtime settings if absent
         default_interval = str(os.getenv("CHECK_INTERVAL", "900"))
         for k, v in (
@@ -694,6 +703,16 @@ def update_product_sellers(product_id: int, sellers: Any) -> None:
             WHERE id = ?
             """,
             (sellers_json, product_id),
+        )
+        conn.commit()
+
+
+def touch_product_last_checked(product_id: int) -> None:
+    """Refresh last_checked_at timestamp when a checked item remains out-of-stock or unchanged."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE tracked_products SET last_checked_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (product_id,),
         )
         conn.commit()
 

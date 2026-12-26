@@ -205,6 +205,8 @@ def _is_boilerplate_offer(text: str) -> bool:
         return True
     if any(k in low for k in ("partner offer", "gst invoice", "business purchase", "amazon pay icici", "amazon pay balance")):
         return True
+    if ("flipkart axis" in low or "flipkart sbi" in low) and "cashback" in low and not re.search(r"₹|rs\.?|inr|\d+", low):
+        return True
     if "no cost emi" in low or "emi starts at" in low or "emi interest savings" in low:
         has_instant_discount = bool(
             re.search(r"(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?\s*(?:off|discount|instant)", low)
@@ -240,11 +242,13 @@ def _extract_offer_discount_inr(text: str) -> float:
 
 
 def _is_generic_bank_offer(text: str) -> bool:
-    """Return True for Amazon generic bank summary lines or rotating numbered bank carousel cards."""
+    """Return True for Amazon/Flipkart generic bank card/EMI offer lines."""
     low = " ".join(str(text or "").lower().split())
-    if not low or "coupon" in low or "buy at" in low:
+    if not low or "coupon" in low or "buy at" in low or "wow deal" in low:
         return False
     if re.match(r"^bank offer\s*\(\d+\)\s*:", low):
+        return True
+    if re.search(r"\((?:credit|debit|emi|upi|net)[^)]*\)", low):
         return True
     return bool(re.search(r"\bbank offer\b.*\bdiscount\b.*\bselect\b.*\bcard", low))
 
@@ -1963,8 +1967,24 @@ async def send_alert_safely(
             logger.warning(f"Bot was blocked by chat {chat_id}. Deactivating alerts for user {user_id}.")
             database.clear_user_products(user_id)
         except Exception as text_e:
-            err_msg = str(text_e)
-            logger.error(f"Failed to dispatch text update to chat {chat_id}: {text_e}")
+            transient_markers = ("connecterror", "readerror", "timedout", "networkerror", "remoteprotocolerror", "timeout")
+            err_kind = f"{type(text_e).__name__.lower()} {str(text_e).lower()}"
+            if any(m in err_kind for m in transient_markers):
+                await asyncio.sleep(1.5)
+                try:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=reply_markup,
+                    )
+                    ok = True
+                except Exception as retry_e:
+                    err_msg = str(retry_e)
+                    logger.error(f"Failed to dispatch text update to chat {chat_id} after retry: {retry_e}")
+            else:
+                err_msg = str(text_e)
+                logger.error(f"Failed to dispatch text update to chat {chat_id}: {text_e}")
 
     database.log_alert(
         user_id=user_id,
@@ -2251,6 +2271,7 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 await asyncio.sleep(0.5)
 
             if not any_in_stock or new_price <= 0:
+                database.touch_product_last_checked(product_id)
                 continue
 
             database.update_product_price(product_id, new_price)
@@ -2441,9 +2462,11 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
 
         elif curr_stock is False:
+            database.touch_product_last_checked(product_id)
             continue
 
         if new_price <= 0:
+            database.touch_product_last_checked(product_id)
             continue
 
         database.update_product_price(product_id, new_price)
