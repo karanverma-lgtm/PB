@@ -669,6 +669,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
+    function fmtIST(ts) {
+      if (!ts) return '—';
+      const s = String(ts).trim();
+      const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+      if (!m) return s;
+      const ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) + (330 * 60 * 1000);
+      const d = new Date(ms);
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} IST`;
+    }
     function fmtPrice(v, cur='₹') {
       if (v === null || v === undefined || v >= 999999990) return 'Restock Only';
       return `${cur}${Number(v).toLocaleString('en-IN', {maximumFractionDigits: 2})}`;
@@ -820,7 +830,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td class="px-4 py-3">${planBadge}</td>
           <td class="px-4 py-3 font-mono text-xs text-slate-300">${esc(u.default_pincode)}</td>
           <td class="px-4 py-3 text-xs"><span class="text-blue-400 font-bold">${u.active_products}</span> / ${u.total_products} • <span class="text-purple-400">${u.triggered_alerts} hits</span></td>
-          <td class="px-4 py-3 text-xs text-slate-400">${esc(u.last_tracked_at || '—')}</td>
+          <td class="px-4 py-3 text-xs text-slate-400">${esc(fmtIST(u.last_tracked_at))}</td>
           <td class="px-4 py-3 text-right whitespace-nowrap">${adminCtrls}<button onclick="filterByUser(${u.user_id})" class="px-2.5 py-1 rounded bg-blue-600/20 hover:bg-blue-600/40 text-blue-300 text-xs">View Items</button></td>
         </tr>`;
       }).join('') || '<tr><td colspan="7" class="px-4 py-6 text-center text-slate-500">No users yet.</td></tr>';
@@ -838,7 +848,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           : `<span title="${esc(a.error_text||'')}" class="px-2 py-0.5 rounded-full text-[11px] bg-rose-500/20 text-rose-300">Failed</span>`;
         const ulabel = a.first_name || a.username ? `${esc(a.first_name||'')} ${a.username ? '@'+esc(a.username) : ''}` : `#${a.user_id}`;
         return `<tr class="hover:bg-slate-800/40 text-xs">
-          <td class="px-4 py-3 whitespace-nowrap text-slate-400">${esc(a.created_at)}</td>
+          <td class="px-4 py-3 whitespace-nowrap text-slate-400">${esc(fmtIST(a.created_at))}</td>
           <td class="px-4 py-3 whitespace-nowrap font-semibold uppercase text-cyan-300">${esc(a.alert_type)}</td>
           <td class="px-4 py-3 whitespace-nowrap text-slate-200">${ulabel}<div class="text-[10px] text-slate-500 font-mono">${a.user_id}</div></td>
           <td class="px-4 py-3 max-w-[200px]"><div class="font-semibold text-white">${esc(a.platform || 'Admin')}</div><div class="text-slate-400 truncate">${esc(a.title || '')}</div></td>
@@ -944,13 +954,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td class="px-4 py-3 text-rose-400">${p.failed}</td>
           <td class="px-4 py-3 font-bold ${clr}">${p.success_rate}%</td>
           <td class="px-4 py-3 text-slate-300">${p.avg_ms} ms</td>
-          <td class="px-4 py-3 text-slate-400">${esc(p.last_at)}</td>
+          <td class="px-4 py-3 text-slate-400">${esc(fmtIST(p.last_at))}</td>
         </tr>`;
       }).join('') || `<tr><td colspan="7" class="px-4 py-6 text-center text-slate-500">No scrapes recorded yet in ${label.toLowerCase()}.</td></tr>`;
 
       document.getElementById('health-errors-tbody').innerHTML = (d.recent_errors || []).map(e => `
         <tr class="hover:bg-slate-800/40 text-xs">
-          <td class="px-4 py-2.5 whitespace-nowrap text-slate-400">${esc(e.created_at)}</td>
+          <td class="px-4 py-2.5 whitespace-nowrap text-slate-400">${esc(fmtIST(e.created_at))}</td>
           <td class="px-4 py-2.5 font-semibold text-rose-300">${esc(e.platform)}</td>
           <td class="px-4 py-2.5 text-slate-400">${e.duration_ms} ms</td>
           <td class="px-4 py-2.5 max-w-xs truncate"><a href="${esc(e.url)}" target="_blank" class="text-blue-400 hover:underline">${esc(e.url)}</a></td>
@@ -1149,7 +1159,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('history-title').textContent = p.title || `Product #${id}`;
       document.getElementById('history-subtitle').textContent = `${p.platform || ''} • Target: ${fmtPrice(p.target_price, p.currency)} • ${hist.length} snapshot(s)`;
 
-      const labels = hist.map(h => h.recorded_at);
+      const labels = hist.map(h => fmtIST(h.recorded_at));
       const prices = hist.map(h => h.price);
       const datasets = [{
         label: `Tracked Price (${p.currency || '₹'})`,
