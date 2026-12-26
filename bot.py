@@ -181,17 +181,20 @@ def format_sellers_block(sellers: list | None, fallback_seller: str | None = Non
 
 
 def _normalize_offer_fingerprint(text: str) -> str:
-    """Normalize offer text to ignore currency/punctuation/decimal/prefix formatting churn."""
+    """Normalize offer text to ignore currency/punctuation/decimal/prefix/card-wording churn."""
     s = " ".join(str(text or "").lower().split())
     s = re.sub(
-        r"^(?:bank offer|instant bank discount|cashback|partner offers?|no cost emi|coupon|special price)\s*:\s*",
+        r"^(?:bank offer(?:\s*\(\d+\))?|instant bank discount|cashback|partner offers?|no cost emi|coupon|special price)\s*:\s*",
         "",
         s,
     )
+    s = re.sub(r"\bselect credit cards(?:,?\s*debit cards)?\b", "select cards", s)
+    s = re.sub(r"\bselect credit/debit cards\b", "select cards", s)
     s = re.sub(r"(?:₹|rs\.?|inr)\s*", "inr ", s)
     s = re.sub(r"(?<=\d),(?=\d)", "", s)
-    s = re.sub(r"(\d)\.0+\b", r"\1", s)
+    s = re.sub(r"(\d)\.\d+\b", r"\1", s)
     s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\b(?:see|shop items|t c|details)\b", " ", s)
     return " ".join(s.split())
 
 
@@ -212,15 +215,59 @@ def _is_boilerplate_offer(text: str) -> bool:
     return False
 
 
-def detect_new_meaningful_offers(prev_offers: list, curr_offers: list) -> list:
-    """Return only newly added, non-boilerplate offers whose normalized fingerprint is not in prev_offers."""
+def _extract_offer_discount_inr(text: str) -> float:
+    """Extract max discount/coupon rupee amount, ignoring minimum purchase thresholds."""
+    low = " ".join(str(text or "").lower().split())
+    if not low:
+        return 0.0
+    cleaned = re.sub(r"min(?:imum)?\s*purchase\s*value\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?", " ", low)
+    cleaned = re.sub(r"orders?\s*above\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?", " ", cleaned)
+    matches = re.findall(
+        r"(?:upto|up to|flat|apply|save|additional\s+(?:flat|up to)|discount\s+(?:of|up to))\s*(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)",
+        cleaned,
+    )
+    matches += re.findall(
+        r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(?:off|discount|instant|coupon)",
+        cleaned,
+    )
+    vals = []
+    for m in matches:
+        try:
+            vals.append(float(m.replace(",", "")))
+        except Exception:
+            pass
+    return max(vals) if vals else 0.0
+
+
+def _is_generic_bank_offer(text: str) -> bool:
+    """Return True for Amazon generic bank summary lines or rotating numbered bank carousel cards."""
+    low = " ".join(str(text or "").lower().split())
+    if not low or "coupon" in low or "buy at" in low:
+        return False
+    if re.match(r"^bank offer\s*\(\d+\)\s*:", low):
+        return True
+    return bool(re.search(r"\bbank offer\b.*\bdiscount\b.*\bselect\b.*\bcard", low))
+
+
+def detect_new_meaningful_offers(prev_offers: list, curr_offers: list, min_bank_jump_inr: float = 250.0) -> list:
+    """Return only newly added, non-boilerplate offers (filtering minor bank drift & rotating cards)."""
     seen_fps = {_normalize_offer_fingerprint(o) for o in (prev_offers or []) if str(o).strip()}
+    prev_max_bank_inr = max(
+        (_extract_offer_discount_inr(o) for o in (prev_offers or []) if _is_generic_bank_offer(o)),
+        default=0.0,
+    )
     new_items = []
     new_fps = set()
     for raw in (curr_offers or []):
         txt = str(raw).strip()
         if not txt or _is_boilerplate_offer(txt):
             continue
+        if _is_generic_bank_offer(txt):
+            amt = _extract_offer_discount_inr(txt)
+            if prev_max_bank_inr > 0:
+                if amt < prev_max_bank_inr + min_bank_jump_inr:
+                    continue
+                prev_max_bank_inr = amt
         fp = _normalize_offer_fingerprint(txt)
         if fp and fp not in seen_fps and fp not in new_fps:
             new_fps.add(fp)
