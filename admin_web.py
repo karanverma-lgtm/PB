@@ -852,10 +852,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return;
       }
       const pct = Math.min(100, Math.round((w.bandwidth_gb / Math.max(0.01, w.bandwidth_limit_gb)) * 100));
+      const rotBanner = (w.accounts && w.accounts.length > 0) ? `
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2 py-0.5 rounded bg-blue-500/20 border border-blue-500/40 text-blue-300 font-semibold">Active: ${esc(w.active_label || w.active_slot || 'default')}</span>
+            <span class="text-slate-400">Next ${esc(w.rotation_days || 15)}-day switch: <strong class="text-slate-200">${esc(w.next_switch_date || '')}</strong> (${esc(w.days_until_switch ?? '')}d)</span>
+          </div>
+          <div class="text-slate-300">Combined remaining: <strong class="text-cyan-400">${esc(w.combined_remaining_gb ?? w.bandwidth_remaining_gb)} / ${esc(w.combined_limit_gb ?? w.bandwidth_limit_gb)} GB</strong></div>
+        </div>` : '';
+      const accCards = (w.accounts && w.accounts.length > 1) ? `
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 mt-3">
+          ${w.accounts.map(a => {
+            const exhausted = !a.ok || Number(a.bandwidth_remaining_gb || 0) <= 0.001;
+            const badge = a.is_active
+              ? '<span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">ACTIVE</span>'
+              : (exhausted
+                  ? '<span class="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40">EXHAUSTED</span>'
+                  : '<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">STANDBY</span>');
+            return `<div class="p-2.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs">
+              <div>
+                <div class="font-semibold text-white">${esc(a.label)}</div>
+                <div class="text-[11px] text-slate-400">${a.ok ? `${a.bandwidth_mb} MB / ${a.bandwidth_limit_gb} GB · ${a.bandwidth_remaining_gb} GB left` : esc(a.error || 'Unavailable')}</div>
+              </div>
+              ${badge}
+            </div>`;
+          }).join('')}
+        </div>` : '';
       el.innerHTML = `
+        ${rotBanner}
         <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
           <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-            <div class="text-xs text-slate-400">Bandwidth Used</div>
+            <div class="text-xs text-slate-400">Bandwidth Used (${esc(w.active_label || 'Active')})</div>
             <div class="text-lg font-bold text-white">${w.bandwidth_mb} MB <span class="text-xs text-slate-400">/ ${w.bandwidth_limit_gb} GB</span></div>
           </div>
           <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
@@ -875,7 +902,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
         <div class="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden">
           <div class="h-full bg-gradient-to-r from-blue-500 to-cyan-400" style="width:${pct}%"></div>
-        </div>`;
+        </div>
+        ${accCards}`;
     }
 
     async function loadHealth() {

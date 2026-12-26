@@ -31,7 +31,7 @@ import logging
 import threading
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, timedelta
 from typing import Optional, Dict, Any, List
 from curl_cffi import requests
 from bs4 import BeautifulSoup
@@ -55,16 +55,79 @@ except Exception:
 _CAMOUFOX_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------
-# Webshare / Proxy Rotation Manager (auto-loads from webshare_io / PROXY_URL)
+# Webshare / Dual-Account 15-Day Proxy Rotation Manager
 # ---------------------------------------------------------------------
 _PROXY_LOCK = threading.Lock()
 _PROXY_CACHE: List[str] = []
 _PROXY_CACHE_TS: float = 0.0
 _PROXY_CACHE_TTL: float = 3600.0  # Refresh Webshare list every 1 hour
+_PROXY_CACHE_SLOT: str = ""
+_ACTIVE_WEBSHARE_SLOT: str = ""
+_PROXY_EXHAUSTED_BY_SLOT: Dict[str, float] = {}
 _PROXY_EXHAUSTED_UNTIL: float = 0.0
 _PROXMINT_CACHE: List[str] = []
 _PROXMINT_CACHE_TS: float = 0.0
 _PROXMINT_CACHE_TTL: float = 900.0  # Refresh ProxMint Indian free proxies every 15 minutes
+
+
+def _clean_env_val(raw: Optional[str]) -> str:
+    return (raw or "").strip().strip('"').strip("'")
+
+
+def _get_webshare_accounts() -> List[Dict[str, str]]:
+    """Return configured Webshare accounts in canonical slot descriptors ('new', 'old')."""
+    accounts: List[Dict[str, str]] = []
+    new_key = _clean_env_val(os.getenv("webshare_io_new") or os.getenv("WEBSHARE_IO_NEW"))
+    old_key = _clean_env_val(os.getenv("webshare_io") or os.getenv("WEBSHARE_IO") or os.getenv("WEBSHARE_API_KEY"))
+    if new_key:
+        accounts.append({"slot": "new", "label": "webshare_io_new", "key": new_key})
+    if old_key and old_key != new_key:
+        accounts.append({"slot": "old", "label": "webshare_io", "key": old_key})
+    return accounts
+
+
+def _get_webshare_rotation_state(today: Optional[date] = None) -> Dict[str, Any]:
+    """Compute 15-day alternating schedule between 'new' (webshare_io_new) and 'old' (webshare_io)."""
+    start_str = _clean_env_val(os.getenv("WEBSHARE_ROTATION_START")) or "2026-12-26"
+    try:
+        start_date = date.fromisoformat(start_str)
+    except Exception:
+        start_date = date(2026, 12, 26)
+    try:
+        rotation_days = max(1, int(_clean_env_val(os.getenv("WEBSHARE_ROTATION_DAYS")) or "15"))
+    except Exception:
+        rotation_days = 15
+
+    cur_day = today or datetime.now(timezone.utc).date()
+    days_elapsed = max(0, (cur_day - start_date).days)
+    cycle_index = days_elapsed // rotation_days
+    scheduled_slot = "new" if (cycle_index % 2 == 0) else "old"
+    other_slot = "old" if scheduled_slot == "new" else "new"
+    next_switch = start_date + timedelta(days=(cycle_index + 1) * rotation_days)
+    days_until_switch = max(0, (next_switch - cur_day).days)
+    return {
+        "scheduled_slot": scheduled_slot,
+        "order": [scheduled_slot, other_slot],
+        "rotation_days": rotation_days,
+        "start_date": start_date.isoformat(),
+        "next_switch_date": next_switch.isoformat(),
+        "days_until_switch": days_until_switch,
+    }
+
+
+def _recompute_all_exhausted_until(now: Optional[float] = None) -> None:
+    """Update global _PROXY_EXHAUSTED_UNTIL: >now only when every configured Webshare slot is in cooldown."""
+    global _PROXY_EXHAUSTED_UNTIL
+    t = time.time() if now is None else now
+    accounts = _get_webshare_accounts()
+    if not accounts:
+        _PROXY_EXHAUSTED_UNTIL = 0.0
+        return
+    expiries = [_PROXY_EXHAUSTED_BY_SLOT.get(acc["slot"], 0.0) for acc in accounts]
+    if all(exp > t for exp in expiries):
+        _PROXY_EXHAUSTED_UNTIL = min(expiries)
+    else:
+        _PROXY_EXHAUSTED_UNTIL = 0.0
 
 
 def _fetch_proxmint_in_proxies(min_score: int = 70, min_uptime: int = 80, limit: int = 8) -> List[str]:
@@ -111,105 +174,147 @@ def _fetch_proxmint_in_proxies(min_score: int = 70, min_uptime: int = 80, limit:
     return list(out)
 
 
-def mark_proxies_exhausted(cooldown_sec: int = 3600) -> None:
-    """Temporarily disable configured Webshare proxy pool after HTTP 402 / bandwidth exhaustion."""
-    global _PROXY_EXHAUSTED_UNTIL, _PROXY_CACHE
+def mark_proxies_exhausted(cooldown_sec: int = 3600, slot: Optional[str] = None) -> None:
+    """Temporarily disable active Webshare slot after HTTP 402 / bandwidth exhaustion and fail over."""
+    global _PROXY_CACHE, _PROXY_CACHE_SLOT, _ACTIVE_WEBSHARE_SLOT
+    now = time.time()
     with _PROXY_LOCK:
-        if time.time() >= _PROXY_EXHAUSTED_UNTIL:
-            logger.warning("Webshare proxy bandwidth exhausted (HTTP 402 / 0 GB remaining). Switching to ProxMint/direct fallback.")
-        _PROXY_EXHAUSTED_UNTIL = time.time() + max(60, int(cooldown_sec))
+        target_slot = slot or _ACTIVE_WEBSHARE_SLOT
+        if target_slot:
+            prev_exp = _PROXY_EXHAUSTED_BY_SLOT.get(target_slot, 0.0)
+            _PROXY_EXHAUSTED_BY_SLOT[target_slot] = now + max(60, int(cooldown_sec))
+            if now >= prev_exp:
+                logger.warning(f"Webshare slot '{target_slot}' bandwidth exhausted (HTTP 402 / 0 GB remaining). Failing over.")
         _PROXY_CACHE = []
+        _PROXY_CACHE_SLOT = ""
+        if target_slot == _ACTIVE_WEBSHARE_SLOT:
+            _ACTIVE_WEBSHARE_SLOT = ""
+        _recompute_all_exhausted_until(now)
 
 
 def _get_proxy_pool(force_refresh: bool = False) -> List[str]:
-    """Return list of configured proxy URLs (Webshare/PROXY_URL if available, else ProxMint IN fallback)."""
-    global _PROXY_CACHE, _PROXY_CACHE_TS, _PROXY_EXHAUSTED_UNTIL
+    """Return proxy URLs using 15-day dual-account Webshare rotation with quota failover & ProxMint fallback."""
+    global _PROXY_CACHE, _PROXY_CACHE_TS, _PROXY_CACHE_SLOT, _ACTIVE_WEBSHARE_SLOT, _PROXY_EXHAUSTED_UNTIL
     now = time.time()
-    if now < _PROXY_EXHAUSTED_UNTIL:
-        return _fetch_proxmint_in_proxies()
     with _PROXY_LOCK:
-        if now < _PROXY_EXHAUSTED_UNTIL:
-            return _fetch_proxmint_in_proxies()
-        if not force_refresh and _PROXY_CACHE and (now - _PROXY_CACHE_TS) < _PROXY_CACHE_TTL:
-            return list(_PROXY_CACHE)
-
-        direct_proxy = (os.getenv("PROXY_URL") or "").strip().strip('"').strip("'")
+        direct_proxy = _clean_env_val(os.getenv("PROXY_URL"))
         if direct_proxy:
             _PROXY_CACHE = [direct_proxy]
             _PROXY_CACHE_TS = now
+            _PROXY_CACHE_SLOT = "direct_env"
+            _ACTIVE_WEBSHARE_SLOT = "direct_env"
+            _PROXY_EXHAUSTED_UNTIL = 0.0
             return list(_PROXY_CACHE)
 
-        token_or_url = (
-            os.getenv("webshare_io")
-            or os.getenv("WEBSHARE_IO")
-            or os.getenv("WEBSHARE_API_KEY")
-            or ""
-        ).strip().strip('"').strip("'")
-
-        if not token_or_url:
+        accounts = _get_webshare_accounts()
+        if not accounts:
             _PROXY_CACHE = []
             _PROXY_CACHE_TS = now
+            _PROXY_CACHE_SLOT = ""
+            _ACTIVE_WEBSHARE_SLOT = ""
             return _fetch_proxmint_in_proxies()
 
-        if token_or_url.startswith(("http://", "https://", "socks4://", "socks5://")):
-            _PROXY_CACHE = [token_or_url]
-            _PROXY_CACHE_TS = now
+        rot = _get_webshare_rotation_state()
+        by_slot = {acc["slot"]: acc for acc in accounts}
+        ordered_accounts = [by_slot[s] for s in rot["order"] if s in by_slot]
+
+        preferred_slot = ""
+        for acc in ordered_accounts:
+            if now >= _PROXY_EXHAUSTED_BY_SLOT.get(acc["slot"], 0.0):
+                preferred_slot = acc["slot"]
+                break
+
+        if not preferred_slot:
+            _recompute_all_exhausted_until(now)
+            return _fetch_proxmint_in_proxies()
+
+        if (
+            not force_refresh
+            and _PROXY_CACHE
+            and (now - _PROXY_CACHE_TS) < _PROXY_CACHE_TTL
+            and _PROXY_CACHE_SLOT == preferred_slot
+        ):
             return list(_PROXY_CACHE)
 
-        # Skip Webshare pool when free/plan bandwidth quota is exhausted
-        try:
-            ws_stats = get_webshare_usage_stats(force_refresh=force_refresh)
-            if ws_stats.get("configured") and ws_stats.get("ok") and float(ws_stats.get("bandwidth_remaining_gb") or 0.0) <= 0.001:
-                logger.warning("Webshare quota exhausted (0.0 GB remaining). Switching to ProxMint Indian proxy fallback.")
-                _PROXY_EXHAUSTED_UNTIL = now + 3600.0
-                _PROXY_CACHE = []
+        for acc in ordered_accounts:
+            slot = acc["slot"]
+            label = acc["label"]
+            token_or_url = acc["key"]
+            if now < _PROXY_EXHAUSTED_BY_SLOT.get(slot, 0.0):
+                continue
+
+            if token_or_url.startswith(("http://", "https://", "socks4://", "socks5://")):
+                _PROXY_CACHE = [token_or_url]
                 _PROXY_CACHE_TS = now
-                return _fetch_proxmint_in_proxies()
-        except Exception:
-            pass
+                _PROXY_CACHE_SLOT = slot
+                _ACTIVE_WEBSHARE_SLOT = slot
+                _recompute_all_exhausted_until(now)
+                return list(_PROXY_CACHE)
 
-        # Treat as Webshare API v2 Token
-        pool: List[str] = []
-        hdrs = {"Authorization": f"Token {token_or_url}"}
-        try:
-            r_cfg = requests.get("https://proxy.webshare.io/api/v2/proxy/config/", headers=hdrs, timeout=10)
-            if r_cfg.status_code == 200:
-                cfg = r_cfg.json()
-                uname = cfg.get("username")
-                pwd = cfg.get("password")
-                if uname and pwd:
-                    pool.append(f"http://{uname}-rotate:{pwd}@p.webshare.io:80")
-        except Exception as e:
-            logger.debug(f"Webshare config fetch failed: {e}")
+            # Skip Webshare account when free/plan bandwidth quota is exhausted
+            try:
+                ws_stats = _fetch_single_webshare_stats(slot, token_or_url, label, force_refresh=force_refresh)
+                if ws_stats.get("ok") and float(ws_stats.get("bandwidth_remaining_gb") or 0.0) <= 0.001:
+                    logger.warning(f"Webshare ({label}) quota exhausted (0.0 GB remaining). Trying next account/fallback.")
+                    _PROXY_EXHAUSTED_BY_SLOT[slot] = now + 3600.0
+                    continue
+            except Exception:
+                pass
 
-        try:
-            r_list = requests.get(
-                "https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page=1&page_size=25",
-                headers=hdrs,
-                timeout=10,
-            )
-            if r_list.status_code == 200:
-                for item in r_list.json().get("results", []):
-                    if not item.get("valid", True):
-                        continue
-                    u = item.get("username")
-                    p = item.get("password")
-                    addr = item.get("proxy_address")
-                    port = item.get("port")
-                    if u and p and addr and port:
-                        px_url = f"http://{u}:{p}@{addr}:{port}"
-                        if px_url not in pool:
-                            pool.append(px_url)
-        except Exception as e:
-            logger.debug(f"Webshare proxy list fetch failed: {e}")
+            # Treat as Webshare API v2 Token
+            pool: List[str] = []
+            hdrs = {"Authorization": f"Token {token_or_url}"}
+            try:
+                r_cfg = requests.get("https://proxy.webshare.io/api/v2/proxy/config/", headers=hdrs, timeout=10)
+                if r_cfg.status_code == 200:
+                    cfg = r_cfg.json()
+                    uname = cfg.get("username")
+                    pwd = cfg.get("password")
+                    if uname and pwd:
+                        pool.append(f"http://{uname}-rotate:{pwd}@p.webshare.io:80")
+            except Exception as e:
+                logger.debug(f"Webshare ({label}) config fetch failed: {e}")
 
-        if pool:
-            logger.info(f"Loaded {len(pool)} Webshare proxy endpoint(s) (rotating + direct pool).")
-            _PROXY_CACHE = pool
-            _PROXY_CACHE_TS = now
-            return list(_PROXY_CACHE)
+            try:
+                r_list = requests.get(
+                    "https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page=1&page_size=25",
+                    headers=hdrs,
+                    timeout=10,
+                )
+                if r_list.status_code == 200:
+                    for item in r_list.json().get("results", []):
+                        if not item.get("valid", True):
+                            continue
+                        u = item.get("username")
+                        p = item.get("password")
+                        addr = item.get("proxy_address")
+                        port = item.get("port")
+                        if u and p and addr and port:
+                            px_url = f"http://{u}:{p}@{addr}:{port}"
+                            if px_url not in pool:
+                                pool.append(px_url)
+            except Exception as e:
+                logger.debug(f"Webshare ({label}) proxy list fetch failed: {e}")
+
+            if pool:
+                logger.info(
+                    f"Loaded {len(pool)} Webshare proxy endpoint(s) from [{label}] "
+                    f"(next 15-day switch: {rot['next_switch_date']})."
+                )
+                _PROXY_CACHE = pool
+                _PROXY_CACHE_TS = now
+                _PROXY_CACHE_SLOT = slot
+                _ACTIVE_WEBSHARE_SLOT = slot
+                _recompute_all_exhausted_until(now)
+                return list(_PROXY_CACHE)
+
         _PROXY_CACHE = []
         _PROXY_CACHE_TS = now
+        _PROXY_CACHE_SLOT = ""
+        _ACTIVE_WEBSHARE_SLOT = ""
+        _recompute_all_exhausted_until(now)
+        if _PROXY_EXHAUSTED_UNTIL <= now:
+            _PROXY_EXHAUSTED_UNTIL = now + 300.0
         return _fetch_proxmint_in_proxies()
 
 
@@ -3675,25 +3780,22 @@ def fetch_sellers(url_or_text: str, pincode: Optional[str] = None) -> Optional[D
     }
 
 
-_webshare_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
+_webshare_slot_cache: Dict[str, Dict[str, Any]] = {}
 
 
-def get_webshare_usage_stats(force_refresh: bool = False) -> Dict[str, Any]:
-    """Fetch live proxy bandwidth, request count, and success rate from Webshare API v2."""
+def _fetch_single_webshare_stats(slot: str, api_key: str, label: str, force_refresh: bool = False) -> Dict[str, Any]:
+    """Fetch live Webshare API v2 bandwidth and request stats for a single account slot (cached 60s)."""
     now = time.time()
-    if not force_refresh and _webshare_cache.get("data") and (now - float(_webshare_cache.get("ts") or 0)) < 60:
-        return _webshare_cache["data"]
-
-    api_key = os.getenv("webshare_io") or os.getenv("WEBSHARE_API_KEY") or ""
-    if not api_key:
-        return {"configured": False, "error": "webshare_io API key not configured"}
+    cached = _webshare_slot_cache.get(slot)
+    if not force_refresh and cached and cached.get("key") == api_key and (now - float(cached.get("ts") or 0)) < 60:
+        return dict(cached["data"])
 
     hdrs = {"Authorization": f"Token {api_key.strip()}"}
-    result: Dict[str, Any] = {"configured": True, "ok": False}
+    result: Dict[str, Any] = {"configured": True, "ok": False, "slot": slot, "label": label}
     try:
         r_agg = requests.get("https://proxy.webshare.io/api/v2/stats/aggregate/", headers=hdrs, timeout=10)
         if r_agg.status_code != 200:
-            result["error"] = f"Webshare aggregate API HTTP {r_agg.status_code}"
+            result["error"] = f"Webshare ({label}) aggregate API HTTP {r_agg.status_code}"
             return result
         agg = r_agg.json() or {}
 
@@ -3720,6 +3822,8 @@ def get_webshare_usage_stats(force_refresh: bool = False) -> Dict[str, Any]:
         result = {
             "configured": True,
             "ok": True,
+            "slot": slot,
+            "label": label,
             "bandwidth_bytes": int(bw_bytes),
             "bandwidth_mb": bw_mb,
             "bandwidth_gb": bw_gb,
@@ -3733,8 +3837,76 @@ def get_webshare_usage_stats(force_refresh: bool = False) -> Dict[str, Any]:
             "countries_used": agg.get("countries_used") or {},
             "plan_name": (sub_info.get("plan") or {}).get("name") if isinstance(sub_info.get("plan"), dict) else "Free / Standard",
         }
-        _webshare_cache["ts"] = now
-        _webshare_cache["data"] = result
+        _webshare_slot_cache[slot] = {"ts": now, "key": api_key, "data": result}
     except Exception as exc:
-        result["error"] = str(exc)
-    return result
+        result["error"] = f"{label}: {exc}"
+    return dict(result)
+
+
+def get_webshare_usage_stats(force_refresh: bool = False) -> Dict[str, Any]:
+    """Fetch live Webshare stats across both rotating accounts (webshare_io_new <-> webshare_io)."""
+    accounts = _get_webshare_accounts()
+    if not accounts:
+        return {"configured": False, "error": "webshare_io / webshare_io_new API key not configured"}
+
+    rot = _get_webshare_rotation_state()
+    by_slot = {acc["slot"]: acc for acc in accounts}
+    ordered_accounts = [by_slot[s] for s in rot["order"] if s in by_slot]
+
+    slot_stats: List[Dict[str, Any]] = []
+    for acc in ordered_accounts:
+        slot_stats.append(_fetch_single_webshare_stats(acc["slot"], acc["key"], acc["label"], force_refresh=force_refresh))
+
+    now = time.time()
+    active_stat: Optional[Dict[str, Any]] = None
+    for st in slot_stats:
+        if (
+            st.get("ok")
+            and float(st.get("bandwidth_remaining_gb") or 0.0) > 0.001
+            and now >= _PROXY_EXHAUSTED_BY_SLOT.get(st["slot"], 0.0)
+        ):
+            active_stat = st
+            break
+    if active_stat is None:
+        for st in slot_stats:
+            if st.get("ok") and float(st.get("bandwidth_remaining_gb") or 0.0) > 0.001:
+                active_stat = st
+                break
+    if active_stat is None:
+        active_stat = slot_stats[0]
+
+    combined_limit_gb = round(sum(float(s.get("bandwidth_limit_gb") or 0.0) for s in slot_stats if s.get("ok")), 2)
+    combined_remaining_gb = round(sum(float(s.get("bandwidth_remaining_gb") or 0.0) for s in slot_stats if s.get("ok")), 4)
+    combined_used_mb = round(sum(float(s.get("bandwidth_mb") or 0.0) for s in slot_stats if s.get("ok")), 2)
+
+    summaries: List[Dict[str, Any]] = []
+    for st in slot_stats:
+        summaries.append({
+            "slot": st.get("slot"),
+            "label": st.get("label"),
+            "is_active": st.get("slot") == active_stat.get("slot"),
+            "is_scheduled": st.get("slot") == rot["scheduled_slot"],
+            "ok": bool(st.get("ok")),
+            "bandwidth_mb": st.get("bandwidth_mb", 0.0),
+            "bandwidth_limit_gb": st.get("bandwidth_limit_gb", 1.0),
+            "bandwidth_remaining_gb": st.get("bandwidth_remaining_gb", 0.0),
+            "success_rate": st.get("success_rate", 0.0),
+            "requests_total": st.get("requests_total", 0),
+            "error": st.get("error"),
+        })
+
+    out = dict(active_stat)
+    out.update({
+        "active_slot": active_stat.get("slot"),
+        "active_label": active_stat.get("label"),
+        "scheduled_slot": rot["scheduled_slot"],
+        "rotation_days": rot["rotation_days"],
+        "start_date": rot["start_date"],
+        "next_switch_date": rot["next_switch_date"],
+        "days_until_switch": rot["days_until_switch"],
+        "combined_limit_gb": combined_limit_gb,
+        "combined_remaining_gb": combined_remaining_gb,
+        "combined_used_mb": combined_used_mb,
+        "accounts": summaries,
+    })
+    return out
