@@ -1251,9 +1251,9 @@ def log_scrape_event(
                     str(error_message or "")[:300],
                 ),
             )
-            # Keep table bounded to last 5,000 events
+            # Keep table bounded to last 50,000 events (~7 days of 15-min cycles)
             cursor.execute(
-                "DELETE FROM scraper_logs WHERE id < (SELECT MAX(id) - 5000 FROM scraper_logs)"
+                "DELETE FROM scraper_logs WHERE id < (SELECT MAX(id) - 50000 FROM scraper_logs)"
             )
             conn.commit()
     except Exception:
@@ -1297,10 +1297,11 @@ def get_scraper_health(hours: int = 24) -> Dict[str, Any]:
             """
             SELECT id, platform, url, duration_ms, error_message, created_at
             FROM scraper_logs
-            WHERE success = 0
+            WHERE success = 0 AND created_at >= datetime('now', ?)
             ORDER BY created_at DESC, id DESC
             LIMIT 40
-            """
+            """,
+            (window,),
         )
         recent_errors = [dict(r) for r in cursor.fetchall()]
 

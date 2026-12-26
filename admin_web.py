@@ -441,9 +441,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <!-- Scraper Platform Health -->
       <div class="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
-        <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
-          <h3 class="text-sm font-bold text-white">Per-Platform Scraper Health (Last 24 Hours)</h3>
-          <button onclick="loadHealth()" class="text-xs text-blue-400 hover:underline">Reload</button>
+        <div class="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <h3 id="health-window-title" class="text-sm font-bold text-white">Per-Platform Scraper Health (Last 24 Hours)</h3>
+          <div class="flex items-center gap-2">
+            <div class="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-xs">
+              <button id="health-btn-1" onclick="setHealthWindow(1)" class="px-2.5 py-1 rounded-md text-slate-400 hover:text-white transition">1 Hour</button>
+              <button id="health-btn-24" onclick="setHealthWindow(24)" class="px-2.5 py-1 rounded-md bg-blue-600 text-white font-semibold transition">24 Hours</button>
+              <button id="health-btn-168" onclick="setHealthWindow(168)" class="px-2.5 py-1 rounded-md text-slate-400 hover:text-white transition">7 Days</button>
+            </div>
+            <button onclick="loadHealth()" class="text-xs text-blue-400 hover:underline ml-1">Reload</button>
+          </div>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full text-left text-sm">
@@ -466,7 +473,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <!-- Recent Error / CAPTCHA Logs -->
       <div class="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
         <div class="px-5 py-3.5 border-b border-slate-800">
-          <h3 class="text-sm font-bold text-white">Recent Scraper Errors & CAPTCHA Blocks</h3>
+          <h3 class="text-sm font-bold text-white">Recent Scraper Errors & CAPTCHA Blocks <span id="health-errors-window" class="text-xs font-normal text-slate-400 ml-1">(Last 24 Hours)</span></h3>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full text-left text-sm">
@@ -906,8 +913,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         ${accCards}`;
     }
 
+    let healthWindowHours = 24;
+    function setHealthWindow(h) {
+      healthWindowHours = h;
+      loadHealth();
+    }
+
     async function loadHealth() {
-      const res = await fetch('/api/health-stats');
+      const label = healthWindowHours === 1 ? 'Last 1 Hour' : (healthWindowHours === 168 ? 'Last 7 Days' : 'Last 24 Hours');
+      const titleEl = document.getElementById('health-window-title');
+      if (titleEl) titleEl.textContent = `Per-Platform Scraper Health (${label})`;
+      const errWinEl = document.getElementById('health-errors-window');
+      if (errWinEl) errWinEl.textContent = `(${label})`;
+      [1, 24, 168].forEach(w => {
+        const btn = document.getElementById(`health-btn-${w}`);
+        if (!btn) return;
+        btn.className = (w === healthWindowHours)
+          ? 'px-2.5 py-1 rounded-md bg-blue-600 text-white font-semibold transition'
+          : 'px-2.5 py-1 rounded-md text-slate-400 hover:text-white transition';
+      });
+      const res = await fetch(`/api/health-stats?hours=${healthWindowHours}`);
       if (!res.ok) return;
       const d = await res.json();
       document.getElementById('health-platforms-tbody').innerHTML = (d.platforms || []).map(p => {
@@ -921,7 +946,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td class="px-4 py-3 text-slate-300">${p.avg_ms} ms</td>
           <td class="px-4 py-3 text-slate-400">${esc(p.last_at)}</td>
         </tr>`;
-      }).join('') || '<tr><td colspan="7" class="px-4 py-6 text-center text-slate-500">No scrapes recorded yet in the last 24h.</td></tr>';
+      }).join('') || `<tr><td colspan="7" class="px-4 py-6 text-center text-slate-500">No scrapes recorded yet in ${label.toLowerCase()}.</td></tr>`;
 
       document.getElementById('health-errors-tbody').innerHTML = (d.recent_errors || []).map(e => `
         <tr class="hover:bg-slate-800/40 text-xs">
@@ -930,7 +955,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td class="px-4 py-2.5 text-slate-400">${e.duration_ms} ms</td>
           <td class="px-4 py-2.5 max-w-xs truncate"><a href="${esc(e.url)}" target="_blank" class="text-blue-400 hover:underline">${esc(e.url)}</a></td>
           <td class="px-4 py-2.5 text-amber-200">${esc(e.error_message)}</td>
-        </tr>`).join('') || '<tr><td colspan="5" class="px-4 py-6 text-center text-slate-500">Zero recent scraper errors logged.</td></tr>';
+        </tr>`).join('') || `<tr><td colspan="5" class="px-4 py-6 text-center text-slate-500">Zero scraper errors logged in ${label.toLowerCase()}.</td></tr>`;
     }
 
     async function loadRuntimeSettings() {
