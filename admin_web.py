@@ -386,6 +386,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <option value="all">All Alert Types</option>
           <option value="price_drop">Price Drop (Target Hit)</option>
           <option value="rate_drop">Rate Drop (Above Target)</option>
+          <option value="best_price_changed">Best Price Changed Digest</option>
           <option value="restock">Back in Stock</option>
           <option value="out_of_stock">Out of Stock</option>
           <option value="offer_change">Offer / Deal</option>

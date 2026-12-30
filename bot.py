@@ -16,8 +16,8 @@ import hashlib
 import random
 import asyncio
 import logging
-from datetime import datetime, timezone
-from typing import Dict, Any, Optional
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Any, Optional, List
 from dotenv import load_dotenv
 
 from telegram import (
@@ -47,6 +47,7 @@ CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 900))
 RESTOCK_ONLY_TARGET = 999999999.0
 DEFAULT_PRODUCT_PINCODES = ("121002", "125103", "127021")
 OFFER_ALERT_COOLDOWN_HOURS = int(os.getenv("OFFER_ALERT_COOLDOWN_HOURS", 24))
+BEST_PRICE_CHANGE_MIN_INR = float(os.getenv("BEST_PRICE_CHANGE_MIN_INR", "250"))
 OOS_CONFIRM_CHECKS = int(os.getenv("OOS_CONFIRM_CHECKS", 2))
 MULTIPIN_CONFIRM_CHECKS = int(os.getenv("MULTIPIN_CONFIRM_CHECKS", 2))
 PRICE_DROP_ALERT_MIN_INR = float(os.getenv("PRICE_DROP_ALERT_MIN_INR", 500.0))
@@ -294,6 +295,249 @@ def merge_offers_history(prev_offers: list, curr_offers: list, limit: int = 25) 
             if len(merged) >= limit:
                 break
     return merged
+
+
+def _clean_bank_name(raw: str) -> str:
+    """Normalize verbose bank titles into crisp display labels for digest lines."""
+    s = " ".join(str(raw or "").split()).strip(" .:-•")
+    if not s:
+        return "Bank"
+    low = s.lower()
+    if "flipkart axis" in low:
+        return "Flipkart Axis"
+    if "flipkart sbi" in low:
+        return "Flipkart SBI"
+    if "idfc first" in low:
+        return "IDFC FIRST"
+    if "multibank" in low or "multi bank" in low:
+        return "Multi-bank"
+    if "punjab national" in low:
+        return "PNB"
+    if "indusind" in low:
+        return "IndusInd"
+    if "icici" in low:
+        return "ICICI"
+    if "hdfc" in low:
+        return "HDFC"
+    if "axis" in low:
+        return "Axis"
+    if "kotak" in low:
+        return "Kotak"
+    if "sbi" in low or "state bank" in low:
+        return "SBI"
+    if "bob" in low or "bank of baroda" in low:
+        return "BOB"
+    if "hsbc" in low:
+        return "HSBC"
+    if "yes bank" in low:
+        return "YES Bank"
+    if "rbl" in low:
+        return "RBL"
+    if "federal" in low:
+        return "Federal"
+    if "onecard" in low:
+        return "OneCard"
+    if "au small" in low:
+        return "AU Bank"
+    s = re.sub(r"\s+Bank$", "", s, flags=re.IGNORECASE).strip()
+    return s or "Bank"
+
+
+def _parse_offer_option(offer_text: str, base_price: float) -> Optional[Dict[str, Any]]:
+    """Parse a single Flipkart/Amazon offer string into net effective price, bank label, and payment mode."""
+    txt = " ".join(str(offer_text or "").split())
+    if not txt or base_price <= 0 or _is_boilerplate_offer(txt):
+        return None
+    low = txt.lower()
+
+    # Flipkart WOW Deal: Buy at ₹75,905 (with Bank/EMI Offer)
+    if "buy at" in low:
+        m_net = re.search(r"buy\s+at\s*(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)", low)
+        if not m_net:
+            return None
+        try:
+            net = float(m_net.group(1).replace(",", ""))
+        except Exception:
+            return None
+        if not (0 < net < base_price):
+            return None
+        return {
+            "net_price": int(round(net)),
+            "bank": "WOW Deal",
+            "mode": "Bank / EMI offer",
+            "is_emi": "emi" in low,
+            "discount": round(base_price - net, 2),
+        }
+
+    # Amazon clip-on coupon: Apply ₹2000 coupon
+    if "coupon" in low:
+        disc = _extract_offer_discount_inr(txt)
+        if not (0 < disc < base_price * 0.65):
+            return None
+        return {
+            "net_price": int(round(base_price - disc)),
+            "bank": "Coupon",
+            "mode": "",
+            "is_emi": False,
+            "discount": disc,
+        }
+
+    disc = _extract_offer_discount_inr(txt)
+    if not (0 < disc < base_price * 0.65):
+        return None
+
+    is_emi = "emi" in low
+    is_nc_emi = "no cost emi" in low
+    if "debit card" in low and "credit card" not in low:
+        card_lbl = "debit card"
+    elif "credit" in low:
+        card_lbl = "credit card"
+    elif "upi" in low and "credit" not in low:
+        card_lbl = "UPI"
+    else:
+        card_lbl = "bank card"
+
+    if is_nc_emi:
+        mode = f"{card_lbl} · No Cost EMI"
+    elif is_emi:
+        mode = f"{card_lbl} · EMI"
+    else:
+        mode = card_lbl
+
+    bank = "Select Banks"
+    m_fk = re.match(r"^([^(:]+?)\s*\(", txt)
+    if m_fk and "bank offer" not in m_fk.group(1).lower():
+        bank = _clean_bank_name(m_fk.group(1))
+    else:
+        m_amz = re.search(r"\bon\s+([A-Za-z0-9 &/-]{2,35}?)\s+(?:Credit|Debit)\s+Card", txt, re.IGNORECASE)
+        if m_amz and "select" not in m_amz.group(1).lower():
+            bank = _clean_bank_name(m_amz.group(1))
+        elif "select" in low:
+            bank = "Select Bank"
+
+    return {
+        "net_price": int(round(base_price - disc)),
+        "bank": bank,
+        "mode": mode,
+        "is_emi": is_emi,
+        "discount": disc,
+    }
+
+
+def compute_best_price_breakdown(base_price: float, offers: list, max_tiers: int = 4) -> Dict[str, Any]:
+    """Compute sorted effective net price tiers from base price + offers, grouping same-price banks."""
+    base_int = int(round(float(base_price or 0.0)))
+    if base_int <= 0:
+        return {"base_price": 0, "best_price": 0, "tiers": []}
+
+    dedup: Dict[tuple, Dict[str, Any]] = {}
+    for raw in (offers or []):
+        opt = _parse_offer_option(str(raw), float(base_price))
+        if not opt:
+            continue
+        k = (opt["bank"].lower(), bool(opt["is_emi"]))
+        prev = dedup.get(k)
+        if prev is None or opt["net_price"] < prev["net_price"]:
+            dedup[k] = opt
+
+    grouped: Dict[tuple, Dict[str, Any]] = {}
+    for opt in dedup.values():
+        gk = (opt["net_price"], opt["mode"], bool(opt["is_emi"]))
+        if gk not in grouped:
+            grouped[gk] = {
+                "net_price": opt["net_price"],
+                "banks": [],
+                "mode": opt["mode"],
+                "is_emi": bool(opt["is_emi"]),
+            }
+        if opt["bank"] not in grouped[gk]["banks"]:
+            grouped[gk]["banks"].append(opt["bank"])
+
+    tiers = sorted(grouped.values(), key=lambda t: (t["net_price"], 0 if not t["is_emi"] else 1))
+    tiers = tiers[:max_tiers]
+    best_price = tiers[0]["net_price"] if tiers else base_int
+    return {"base_price": base_int, "best_price": best_price, "tiers": tiers}
+
+
+def _format_ist_short_now(now_utc: Optional[datetime] = None) -> str:
+    """Format current timestamp in IST as '11:17 am · 30 Dec'."""
+    dt_utc = now_utc or datetime.now(timezone.utc)
+    dt_ist = dt_utc + timedelta(hours=5, minutes=30)
+    h24 = dt_ist.hour
+    ampm = "am" if h24 < 12 else "pm"
+    h12 = h24 % 12 or 12
+    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    return f"{h12}:{dt_ist.minute:02d} {ampm} · {dt_ist.day} {months[dt_ist.month - 1]}"
+
+
+def format_best_price_digest_messages(
+    platform: str,
+    entries: list,
+    chunk_size: int = 5,
+    now_utc: Optional[datetime] = None,
+) -> List[str]:
+    """Build paginated Telegram HTML digest messages matching the 🏦 Best price changed format."""
+    if not entries:
+        return []
+    total = len(entries)
+    time_str = _format_ist_short_now(now_utc)
+    messages: List[str] = []
+
+    for start_idx in range(0, total, max(1, chunk_size)):
+        chunk = entries[start_idx:start_idx + max(1, chunk_size)]
+        end_idx = start_idx + len(chunk)
+        if total > chunk_size:
+            range_tag = f" ({start_idx + 1}–{end_idx} of {total})"
+        elif total > 1:
+            range_tag = f" ({total})"
+        else:
+            range_tag = ""
+
+        lines: List[str] = [f"🏦 <b>Best price changed · {html.escape(platform)}{range_tag}</b>", ""]
+        for offset, e in enumerate(chunk):
+            num = start_idx + offset + 1
+            title_short = html.escape(" ".join(str(e.get("title") or "Product").split())[:95])
+            prod_url = html.escape(str(e.get("url") or ""), quote=True)
+            base_int = int(round(float(e.get("base_price") or 0)))
+            best_int = int(round(float(e.get("best_price") or base_int)))
+            prev_int = int(round(float(e.get("prev_best") or best_int)))
+            tiers = e.get("tiers") or []
+
+            lines.append(f'<a href="{prod_url}"><b>{num}. {title_short}…</b></a>')
+            if tiers:
+                for ti, tier in enumerate(tiers):
+                    banks = tier.get("banks") or []
+                    banks_str = html.escape(", ".join(banks))
+                    mode = str(tier.get("mode") or "")
+                    if len(banks) > 1 and mode:
+                        mode = re.sub(r"\b(credit|debit) card\b", r"\1 cards", mode)
+                    with_part = f" with {banks_str}" + (f" {html.escape(mode)}" if mode else "")
+                    net_val = int(round(float(tier.get("net_price") or best_int)))
+                    if ti == 0:
+                        lines.append(f"₹{base_int:,} → 💰 <b>₹{net_val:,}</b>{with_part}")
+                    else:
+                        lines.append(f"📆 <b>₹{net_val:,}</b>{with_part}")
+            else:
+                lines.append(f"💰 <b>₹{base_int:,}</b> (base price)")
+
+            seller = " ".join(str(e.get("seller") or "").split())
+            if seller:
+                lines.append(f"<i>sold by {html.escape(seller[:45])}</i>")
+
+            diff = best_int - prev_int
+            if diff < 0:
+                lines.append(f"↓ <b>₹{abs(diff):,} better</b> than before (was ₹{prev_int:,})")
+            elif diff > 0:
+                lines.append(f"↑ <b>₹{abs(diff):,} worse</b> than before (was ₹{prev_int:,})")
+
+            pin_summary = str(e.get("pin_summary") or "").strip()
+            if pin_summary:
+                lines.append(f"📍 {html.escape(pin_summary)}")
+            lines.append("")
+
+        lines.append(f"🕒 {time_str}")
+        messages.append("\n".join(lines))
+    return messages
 
 
 def build_offers_message(product: dict, user_pin: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -1909,11 +2153,12 @@ async def send_alert_safely(
     user_id: int,
     text: str,
     image_url: Optional[str],
-    reply_markup: InlineKeyboardMarkup,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
     alert_type: str = "info",
     product_id: Optional[int] = None,
     platform: str = "",
     title: str = "",
+    disable_web_page_preview: bool = False,
 ) -> bool:
     """Send alert message/photo to chat, handling flood control/blocks and logging delivery."""
     preview = " ".join(re.sub(r"<[^>]+>", "", text).split())[:220]
@@ -1934,13 +2179,20 @@ async def send_alert_safely(
                 text=text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
+                disable_web_page_preview=disable_web_page_preview,
             )
         ok = True
     except RetryAfter as flood_err:
         logger.warning(f"Telegram FloodControl: Waiting {flood_err.retry_after}s...")
         await asyncio.sleep(flood_err.retry_after + 1.0)
         try:
-            await context.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+                disable_web_page_preview=disable_web_page_preview,
+            )
             ok = True
         except Forbidden as exc:
             err_msg = f"Forbidden: {exc}"
@@ -1960,6 +2212,7 @@ async def send_alert_safely(
                 text=text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
+                disable_web_page_preview=disable_web_page_preview,
             )
             ok = True
         except Forbidden as exc:
@@ -1977,6 +2230,7 @@ async def send_alert_safely(
                         text=text,
                         parse_mode=ParseMode.HTML,
                         reply_markup=reply_markup,
+                        disable_web_page_preview=disable_web_page_preview,
                     )
                     ok = True
                 except Exception as retry_e:
@@ -2189,6 +2443,8 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 except Exception as e:
                     logger.error(f"Error in batched Apify check for {plat_key} (PIN {pin_key}): {e}")
 
+    best_price_digest_buckets: Dict[tuple, List[Dict[str, Any]]] = {}
+
     for item in due_products:
         product_id = item["id"]
         target_price = item["target_price"]
@@ -2223,11 +2479,6 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             clean_curr_offers = [str(o).strip() for o in curr_offers if str(o).strip()]
             prev_offers = item.get("offers") or []
             clean_prev_offers = [str(o).strip() for o in prev_offers if str(o).strip()]
-            new_offers = detect_new_meaningful_offers(clean_prev_offers, clean_curr_offers)
-            offers_changed = bool(
-                new_offers
-                and not database.has_recent_offer_alert(product_id, hours=OFFER_ALERT_COOLDOWN_HOURS)
-            )
 
             prev_pin_status = item.get("pincode_status") or {}
             any_in_stock = any(curr_pin_status.values())
@@ -2278,6 +2529,11 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             database.record_price_history(product_id, new_price, is_in_stock=True)
             if prod_data.get("sellers"):
                 database.update_product_sellers(product_id, prod_data["sellers"])
+            if clean_curr_offers:
+                database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
+            bp = compute_best_price_breakdown(new_price, clean_curr_offers)
+            prev_best = item.get("best_effective_price")
+            database.update_product_best_effective_price(product_id, bp["best_price"])
             pins_display = ", ".join(summary["in_stock_pins"])
 
             if not is_restock_only(target_price) and new_price <= target_price:
@@ -2311,8 +2567,6 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 prev_known = float(item.get("current_price") or item.get("initial_price") or 0.0)
                 send_rd, rd_amt, rd_pct = _should_send_rate_drop_alert(product_id, prev_known, new_price, target_price)
                 if send_rd:
-                    if clean_curr_offers:
-                        database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
                     rd_text, rd_kb = _build_rate_drop_message(
                         badge_escaped, title_escaped, currency, prev_known, new_price, target_price,
                         pins_display, offers_block, platform, prod_url, product_id, rd_amt, rd_pct,
@@ -2322,32 +2576,25 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                         alert_type="rate_drop", product_id=product_id, platform=platform, title=title,
                     )
                     await asyncio.sleep(0.5)
-                elif offers_changed:
-                    database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
-                    offer_lines = "\n".join(f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers)
-                    offer_kb = InlineKeyboardMarkup([
-                        [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
-                        [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
-                        [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")],
-                    ])
-                    offer_text = (
-                        f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"📦 <b>{title_escaped}...</b>\n\n"
-                        f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
-                        f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
-                        f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
-                        f"📍 <b>In Stock at PIN(s):</b> <code>{pins_display}</code>\n\n"
-                        f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
-                        f"{offer_lines}\n"
-                        f"━━━━━━━━━━━━━━━━━━━\n"
-                        f"🔥 Check out the deal before the offer expires!"
-                    )
-                    await send_alert_safely(
-                        context, chat_id, user_id, offer_text, image_url, offer_kb,
-                        alert_type="offer_change", product_id=product_id, platform=platform, title=title,
-                    )
-                    await asyncio.sleep(0.5)
+                elif (
+                    prev_best is not None
+                    and float(prev_best) > 0
+                    and abs(bp["best_price"] - float(prev_best)) >= BEST_PRICE_CHANGE_MIN_INR
+                ):
+                    in_cnt = len(summary["in_stock_pins"])
+                    tot_cnt = len(item_pins)
+                    pin_line = f"In stock at {in_cnt}/{tot_cnt} pincodes ({pins_display})"
+                    best_price_digest_buckets.setdefault((chat_id, user_id, platform), []).append({
+                        "product_id": product_id,
+                        "title": title,
+                        "url": prod_url,
+                        "base_price": bp["base_price"],
+                        "best_price": bp["best_price"],
+                        "prev_best": prev_best,
+                        "tiers": bp["tiers"],
+                        "seller": prod_data.get("seller") or "",
+                        "pin_summary": pin_line,
+                    })
             continue
 
         # ====================================================
@@ -2375,11 +2622,6 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         title_escaped = html.escape(title[:75])
         badge_escaped = html.escape(badge)
         offers_block = format_offers_block(prod_data.get("offers"))
-        new_offers = detect_new_meaningful_offers(clean_prev_offers, clean_curr_offers)
-        offers_changed = bool(
-            new_offers
-            and not database.has_recent_offer_alert(product_id, hours=OFFER_ALERT_COOLDOWN_HOURS)
-        )
 
         if curr_stock is True:
             _PENDING_OOS_STRIKES.pop(product_id, None)
@@ -2473,6 +2715,11 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         database.record_price_history(product_id, new_price, is_in_stock=True)
         if prod_data.get("sellers"):
             database.update_product_sellers(product_id, prod_data["sellers"])
+        if clean_curr_offers:
+            database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
+        bp = compute_best_price_breakdown(new_price, clean_curr_offers)
+        prev_best = item.get("best_effective_price")
+        database.update_product_best_effective_price(product_id, bp["best_price"])
 
         keyboard = [
             [InlineKeyboardButton(f"🛒 {'Buy Now on' if (not is_restock_only(target_price) and new_price <= target_price) else 'View on'} {platform}", url=prod_url)],
@@ -2518,8 +2765,6 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             prev_known = float(item.get("current_price") or item.get("initial_price") or 0.0)
             send_rd, rd_amt, rd_pct = _should_send_rate_drop_alert(product_id, prev_known, new_price, target_price)
             if send_rd:
-                if clean_curr_offers:
-                    database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
                 rd_text, rd_kb = _build_rate_drop_message(
                     badge_escaped, title_escaped, currency, prev_known, new_price, target_price,
                     pin, offers_block, platform, prod_url, product_id, rd_amt, rd_pct,
@@ -2530,38 +2775,43 @@ async def check_prices_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     alert_type="rate_drop", product_id=product_id, platform=platform, title=title,
                 )
                 await asyncio.sleep(0.5)
-            elif offers_changed:
-                database.update_product_offers(product_id, merge_offers_history(clean_prev_offers, clean_curr_offers))
-                logger.info(f"Offer Change Triggered: #{product_id} on {platform} with {len(new_offers)} new offer(s)")
-
-                offer_lines = "\n".join(
-                    f"• {html.escape(' '.join(o.split())[:180])}" for o in clean_curr_offers
-                )
-                offer_kb = [
-                    [InlineKeyboardButton(f"🛒 View Deal on {platform}", url=prod_url)],
-                    [InlineKeyboardButton("💳 All Offer Details", callback_data=f"offers_{product_id}")],
-                    [InlineKeyboardButton("🛑 Stop Tracking", callback_data=f"del_{product_id}")]
-                ]
-                offer_text = (
-                    f"🏷️🎁 <b>{badge_escaped} NEW OFFER / DEAL ALERT!</b> 🎁🏷️\n"
-                    f"━━━━━━━━━━━━━━━━━━━\n"
-                    f"📦 <b>{title_escaped}...</b>\n\n"
-                    f"⚡ <b>New discount, coupon, or bank deal detected on this product!</b>\n"
-                    f"💰 <b>Current Price:</b> <code>{currency}{new_price:,.2f}</code>\n"
-                    f"🎯 <b>Your Target:</b> <code>{currency}{target_price:,.2f}</code>\n"
-                    f"📍 <b>Delivery PIN:</b> <code>{pin}</code>\n\n"
-                    f"💳 <b>Updated Offers & Discounts ({len(clean_curr_offers)}):</b>\n"
-                    f"{offer_lines}\n"
-                    f"━━━━━━━━━━━━━━━━━━━\n"
-                    f"🔥 Check out the deal before the offer expires!"
-                )
-                await send_alert_safely(
-                    context, chat_id, user_id, offer_text, image_url, InlineKeyboardMarkup(offer_kb),
-                    alert_type="offer_change", product_id=product_id, platform=platform, title=title,
-                )
-                await asyncio.sleep(0.5)
+            elif (
+                prev_best is not None
+                and float(prev_best) > 0
+                and abs(bp["best_price"] - float(prev_best)) >= BEST_PRICE_CHANGE_MIN_INR
+            ):
+                best_price_digest_buckets.setdefault((chat_id, user_id, platform), []).append({
+                    "product_id": product_id,
+                    "title": title,
+                    "url": prod_url,
+                    "base_price": bp["base_price"],
+                    "best_price": bp["best_price"],
+                    "prev_best": prev_best,
+                    "tiers": bp["tiers"],
+                    "seller": prod_data.get("seller") or "",
+                    "pin_summary": f"Deliverable to PIN {pin}",
+                })
             else:
                 logger.debug(f"Silent check #{product_id} on {platform}: {new_price} > target {target_price}")
+
+    # Flush batched "🏦 Best price changed" digests per (chat, user, platform)
+    for (d_chat_id, d_user_id, d_platform), entries in best_price_digest_buckets.items():
+        digest_msgs = format_best_price_digest_messages(d_platform, entries, chunk_size=5)
+        for msg_html in digest_msgs:
+            await send_alert_safely(
+                context,
+                d_chat_id,
+                d_user_id,
+                msg_html,
+                None,
+                None,
+                alert_type="best_price_changed",
+                product_id=entries[0]["product_id"],
+                platform=d_platform,
+                title=f"Best price changed ({len(entries)} items)",
+                disable_web_page_preview=True,
+            )
+            await asyncio.sleep(0.4)
 
 
 # ---------------------------------------------------------

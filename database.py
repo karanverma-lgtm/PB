@@ -209,6 +209,12 @@ def init_db() -> None:
             except Exception:
                 pass
 
+        if "best_effective_price" not in columns:
+            try:
+                cursor.execute("ALTER TABLE tracked_products ADD COLUMN best_effective_price REAL DEFAULT NULL")
+            except Exception:
+                pass
+
         cursor.execute("PRAGMA table_info(user_settings)")
         us_columns = [row["name"] for row in cursor.fetchall()]
         for col_name, col_type in (
@@ -592,6 +598,7 @@ def get_product_by_id(product_id: int, user_id: Optional[int] = None) -> Optiona
                 """
                 SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
                        target_price, initial_price, current_price, lowest_price, currency, pincode,
+                       best_effective_price,
                        COALESCE(is_in_stock, 1) AS is_in_stock,
                        COALESCE(offers, '[]') AS offers,
                        COALESCE(sellers, '[]') AS sellers,
@@ -608,6 +615,7 @@ def get_product_by_id(product_id: int, user_id: Optional[int] = None) -> Optiona
                 """
                 SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
                        target_price, initial_price, current_price, lowest_price, currency, pincode,
+                       best_effective_price,
                        COALESCE(is_in_stock, 1) AS is_in_stock,
                        COALESCE(offers, '[]') AS offers,
                        COALESCE(sellers, '[]') AS sellers,
@@ -631,6 +639,7 @@ def get_user_products(user_id: int) -> List[Dict[str, Any]]:
             """
             SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
                    target_price, initial_price, current_price, lowest_price, currency, pincode,
+                   best_effective_price,
                    COALESCE(is_in_stock, 1) AS is_in_stock,
                    COALESCE(offers, '[]') AS offers,
                    COALESCE(sellers, '[]') AS sellers,
@@ -653,6 +662,7 @@ def get_all_active_products() -> List[Dict[str, Any]]:
             """
             SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
                    target_price, initial_price, current_price, lowest_price, currency, pincode,
+                   best_effective_price,
                    COALESCE(is_in_stock, 1) AS is_in_stock,
                    COALESCE(offers, '[]') AS offers,
                    COALESCE(sellers, '[]') AS sellers,
@@ -713,6 +723,16 @@ def touch_product_last_checked(product_id: int) -> None:
         conn.execute(
             "UPDATE tracked_products SET last_checked_at = CURRENT_TIMESTAMP WHERE id = ?",
             (product_id,),
+        )
+        conn.commit()
+
+
+def update_product_best_effective_price(product_id: int, best_price: float) -> None:
+    """Persist latest computed best effective net price (after bank/EMI/coupon offers)."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE tracked_products SET best_effective_price = ? WHERE id = ?",
+            (float(best_price), product_id),
         )
         conn.commit()
 
@@ -897,6 +917,7 @@ def get_product_by_id_admin(product_id: int) -> Optional[Dict[str, Any]]:
             """
             SELECT id, user_id, chat_id, platform, asin AS item_id, title, url, image_url,
                    target_price, initial_price, current_price, lowest_price, currency, pincode,
+                   best_effective_price,
                    COALESCE(is_in_stock, 1) AS is_in_stock,
                    COALESCE(offers, '[]') AS offers,
                    COALESCE(sellers, '[]') AS sellers,
@@ -952,6 +973,7 @@ def get_all_tracked_products_admin(
             f"""
             SELECT tp.id, tp.user_id, tp.chat_id, tp.platform, tp.asin AS item_id, tp.title, tp.url, tp.image_url,
                    tp.target_price, tp.initial_price, tp.current_price, tp.lowest_price, tp.currency, tp.pincode,
+                   tp.best_effective_price,
                    COALESCE(tp.is_in_stock, 1) AS is_in_stock,
                    COALESCE(tp.offers, '[]') AS offers,
                    COALESCE(tp.sellers, '[]') AS sellers,
